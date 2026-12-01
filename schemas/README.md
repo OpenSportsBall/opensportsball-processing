@@ -13,7 +13,7 @@ change them there and re-sync.
   (`processing/spikes/engine.py`), which the Mac app and the cloud job
   read and write.
 
-Pinned from main repo commit: `b42d595`
+Pinned from main repo commit: `2c268ca`
 
 Check or update the copy against a local checkout of the main repo:
 
