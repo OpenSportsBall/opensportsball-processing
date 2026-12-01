@@ -94,6 +94,11 @@ OUT_W, OUT_H = 1920, 1080  # the render, unless OSB_RENDER_HEIGHT asks for more 
 # what the upload copy has always asked for: hardware gives ~2/3 of it.
 PIECE_RATE = {1080: ("16M", None), 1440: ("45M", "45M")}
 PANO_DEG_PER_PX = 0.08  # pass A panorama resolution
+# The full-field panorama (aim "pano", or OSB_PANO beside the follow view):
+# an 8K sphere's density, where the phones have ~26 px/deg at the centre of
+# the frame. PANO_PX_PER_DEG and PANO_BITRATE change them.
+PANO_PX_PER_DEG = float(os.environ.get("PANO_PX_PER_DEG", 7680 / 360))
+PANO_BITRATE = os.environ.get("PANO_BITRATE", "40M")
 WARMUP_S = 20           # background model warm-up before the excerpt
 MIN_HFOV, MAX_HFOV = 50.0, 70.0  # below ~55 deg a 1080p view upsamples the 4K source (26 px/deg at a phone's centre)
 MARGIN_DEG = 4.0        # framing margin on each side of the players
@@ -2250,8 +2255,10 @@ def main(rec: Path, seg: int, start: float, seconds: float, aim: str = "play", f
 
         prof = cProfile.Profile()
         prof.enable()
-    yaw, pitch, hfov = plan_path(rec, out, seg, start, dets, (y0, y1, p0, p1), aim, features, alone_frames, main_yaw,
-                                 cm)
+    pano_only = aim == "pano"  # no path, so no ball, roles or pitch files are read
+    if not pano_only:
+        yaw, pitch, hfov = plan_path(rec, out, seg, start, dets, (y0, y1, p0, p1), aim, features, alone_frames,
+                                     main_yaw, cm)
     if by_function:
         prof.disable()
         print("path planning, by function:", flush=True)
@@ -2264,36 +2271,63 @@ def main(rec: Path, seg: int, start: float, seconds: float, aim: str = "play", f
     tag = "_".join([aim, *features])
 
     # Pass B: render the virtual camera from full-resolution frames. Each
-    # pixel comes from one phone, switching at that frame's seam.
-    out_h = int(os.environ.get("OSB_RENDER_HEIGHT") or OUT_H)
-    if out_h not in PIECE_RATE:
-        sys.exit(f"OSB_RENDER_HEIGHT={out_h}: the render is one of {sorted(PIECE_RATE)} high")
-    out_w = out_h * OUT_W // OUT_H
-    print(f"pass B: rendering {out_w} x {out_h}", flush=True)
-    renderer = gpu.ViewRenderer([cm, cs], flip, SRC_W, out_w, out_h, gains, main_right,
-                                p0, step, np.radians(SEAM_FEATHER_DEG),
-                                np.radians(TONE_FEATHER_DEG), dev)
+    # pixel comes from one phone, switching at that frame's seam. With
+    # OSB_PANO=<file.mp4> the full-field panorama is rendered from the same
+    # frames and seams into that file (and <file>.json says what it covers);
+    # aim "pano" renders the panorama alone, to follow/follow_pano.mp4
+    # unless OSB_PANO names another file.
+    feather, tone = np.radians(SEAM_FEATHER_DEG), np.radians(TONE_FEATHER_DEG)
     seams_t = torch.tensor(np.array(seams), dtype=torch.float32, device=dev)
+    renderer = enc = pano = pano_enc = None
+    if not pano_only:
+        out_h = int(os.environ.get("OSB_RENDER_HEIGHT") or OUT_H)
+        if out_h not in PIECE_RATE:
+            sys.exit(f"OSB_RENDER_HEIGHT={out_h}: the render is one of {sorted(PIECE_RATE)} high")
+        out_w = out_h * OUT_W // OUT_H
+        print(f"pass B: rendering {out_w} x {out_h}", flush=True)
+        renderer = gpu.ViewRenderer([cm, cs], flip, SRC_W, out_w, out_h, gains, main_right,
+                                    p0, step, feather, tone, dev)
+        enc = NV12Encoder(out / f"follow_{tag}.mp4", out_w, out_h, FPS, *PIECE_RATE[out_h])
+    pano_path = os.environ.get("OSB_PANO") or (str(out / "follow_pano.mp4") if pano_only else None)
+    if pano_path:
+        pano = gpu.PanoRenderer([cm, cs], flip, SRC_W, (y0, y1, p0, p1), PANO_PX_PER_DEG, gains, main_right,
+                                p0, step, feather, tone, dev)
+        print(f"pass B: panorama {pano.ow} x {pano.oh} at {PANO_PX_PER_DEG:.2f} px/deg, yaw {np.degrees(y0):.1f}.."
+              f"{np.degrees(y1):.1f}, pitch {np.degrees(p0):.1f}..{np.degrees(p1):.1f} deg", flush=True)
+        pano_enc = NV12Encoder(Path(pano_path), pano.ow, pano.oh, FPS, PANO_BITRATE, None)
     streams = streams_at(start, seconds, SRC_W)
-    enc = NV12Encoder(out / f"follow_{tag}.mp4", out_w, out_h, FPS, *PIECE_RATE[out_h])
     for i, (fa, fb) in enumerate(zip(*streams)):
         sw.lap("B: decode")
         if i >= T:
             break
         frames = [gpu.upload_nv12(f, SRC_W, SRC_H, dev) for f in (fa, fb)]
         part("B: frames to planes")
-        # The frame stays on the GPU: the encoder's thread copies it down and writes it.
-        frame = renderer.render(frames, yaw[i], pitch[i], hfov[i], seams_t[i], on_gpu=True)
-        part("B: render")
-        sw.lap("B: render")
-        enc.write(frame)
-        sw.lap("B: encode (waiting for room)")
+        if renderer is not None:
+            # The frame stays on the GPU: the encoder's thread copies it down and writes it.
+            frame = renderer.render(frames, yaw[i], pitch[i], hfov[i], seams_t[i], on_gpu=True)
+            part("B: render")
+            sw.lap("B: render")
+            enc.write(frame)
+            sw.lap("B: encode (waiting for room)")
+        if pano is not None:
+            frame = pano.render_frame(frames, seams_t[i], on_gpu=True)
+            sw.lap("B: panorama render")
+            pano_enc.write(frame)
+            sw.lap("B: panorama encode (waiting for room)")
         if i % 300 == 0:
             print(f"pass B: frame {i}/{T}", flush=True)
-    enc.close()
+    for e in (enc, pano_enc):
+        if e is not None:
+            e.close()
     sw.lap("B: encode (the last frames)")
-    print(f"pass B: the encoder's thread was busy {enc.busy_s:.1f} s copying frames down and writing them", flush=True)
-    print(f"wrote {out / f'follow_{tag}.mp4'}")
+    if enc is not None:
+        print(f"pass B: the encoder's thread was busy {enc.busy_s:.1f} s copying frames down and writing them",
+              flush=True)
+        print(f"wrote {out / f'follow_{tag}.mp4'}")
+    if pano is not None:
+        Path(pano_path).with_suffix(".json").write_text(json.dumps(
+            {"segment": seg, "startS": start, "seconds": seconds, **pano.meta}, indent=1) + "\n")
+        print(f"wrote {pano_path}")
     print("time by stage:\n" + sw.report({"A": nA, "B": T}))
 
 

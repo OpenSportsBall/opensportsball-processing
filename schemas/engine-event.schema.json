@@ -173,6 +173,13 @@
             "null"
           ],
           "description": "The YouTube copy (game-youtube.mp4, 1440p) when the job asked for one and it is made."
+        },
+        "panoramaOutput": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The whole-field panorama (game-panorama.mp4) when the job asked for one and it is made."
         }
       },
       "required": [
@@ -292,10 +299,6 @@
                     "type": "number",
                     "description": "How long the stage took."
                   },
-                  "kept": {
-                    "type": "boolean",
-                    "description": "The stage's results were there from an earlier run: nothing was run, so there is no time."
-                  },
                   "log": {
                     "type": "string",
                     "description": "The stage's log file."
@@ -347,6 +350,13 @@
             "null"
           ],
           "description": "The YouTube copy (game-youtube.mp4, 1440p) when the job asked for one and it is made."
+        },
+        "panoramaOutput": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The whole-field panorama (game-panorama.mp4) when the job asked for one and it is made."
         }
       }
     },

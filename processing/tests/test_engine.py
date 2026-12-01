@@ -530,6 +530,134 @@ def test_a_game_that_is_1440p_already_is_its_own_youtube_copy(tmp_path, monkeypa
     assert engine.youtube_made(job) == out / "game.mp4" and not (out / "game-youtube.mp4").exists()
 
 
+def test_the_panorama_is_counted_in_the_disk_check(tmp_path, monkeypatch):
+    job = footage_job(tmp_path, segs=10)
+    monkeypatch.setattr(engine, "game_seconds", lambda j: 6000.0)
+    job.height = 1080
+    need = engine.disk_needed(job)
+    job.panorama = True
+    assert engine.disk_needed(job) == pytest.approx(need + 2 * 5999 * engine.PANO_BPS)  # its pieces, and their join
+    out = job.rec / "fullgame"
+    (out / "pieces").mkdir(parents=True)
+    (out / "pieces" / "pano_00.mp4").write_bytes(b"x")  # the first 10 minutes' piece is made
+    assert engine.disk_needed(job) == pytest.approx(need + (2 * 5999 - 600) * engine.PANO_BPS)
+    (out / "game.mp4").write_bytes(b"x")
+    (out / "done.json").write_text("{}")         # the game is done: only the panorama is still to be written
+    assert engine.disk_needed(job) == pytest.approx((2 * 5999 - 600) * engine.PANO_BPS)
+    (out / "game-panorama.mp4").write_bytes(b"x")
+    (out / "done.json").write_text(json.dumps({"panorama": "game-panorama.mp4"}))
+    assert engine.disk_needed(job) == 0
+
+
+def test_a_job_asks_for_the_panorama(tmp_path):
+    job = make_job(tmp_path)
+    assert not job.panorama and engine.panorama_copy(job, job.rec / "fullgame" / "game.mp4") == {}
+    (tmp_path / "job.json").write_text(json.dumps({"schemaVersion": 1, "recording": "rec", "output": {"panorama": True}}))
+    assert engine.Job(tmp_path / "job.json").panorama
+
+
+def tiny_video(path, seconds=2):
+    import subprocess
+
+    subprocess.run([engine.accel.ffmpeg(), "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440", "-t", str(seconds), "-c:v", "libx264", "-preset",
+                    "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", str(path)], check=True)
+
+
+@pytest.mark.skipif(__import__("shutil").which(engine.accel.ffmpeg()) is None, reason="needs ffmpeg")
+def test_the_panorama_of_a_finished_game(tmp_path, monkeypatch, capsys):
+    """Asked for after the game is done: fullgame.py --panorama-only makes it (stood in for here),
+    it is checked against the game's length, its pieces go, and a rerun makes nothing again."""
+    job = make_job(tmp_path)
+    job.height, job.panorama = 1080, True
+    monkeypatch.setattr(engine, "game_seconds", lambda j: 3.0)  # one chunk, which stops 1 s short
+    monkeypatch.setattr(engine, "check_disk", lambda j: None)
+    out = job.rec / "fullgame"
+    (out / "pieces").mkdir(parents=True)
+    game, pano = out / "game.mp4", out / "game-panorama.mp4"
+    tiny_video(game)
+    (out / "done.json").write_text(json.dumps({"output": "game.mp4", "seconds": 5}))
+    assert engine.panorama_made(job) is None and "panorama" in engine.next_step(job, None)
+    ran = []
+
+    def fullgame(j, name, args, *, watch=None, **kw):
+        ran.append(args)
+        (out / "pieces" / "pano_00.mp4").write_bytes(b"a piece")
+        (out / "pieces" / "pano_00.part.json").write_text("{}")
+        (j.dir / "events.jsonl").write_text(
+            json.dumps({"event": "plan", "chunks": 1, "done": [], "panoDone": []}) + "\n"
+            + json.dumps({"event": "chunk", "stage": "pano", "chunk": 0, "ok": True, "seconds": 1}) + "\n")
+        watch(None)
+        tiny_video(pano)
+
+    monkeypatch.setattr(engine, "step", fullgame)
+    job.dir.mkdir(parents=True, exist_ok=True)
+    assert engine.panorama_copy(job, game) == {"panoramaOutput": str(pano)}
+    assert ran[0][0] == "fullgame.py" and "--panorama-only" in ran[0]
+    assert engine.panorama_made(job) == pano and not (out / "pieces").exists()
+    d = json.loads((out / "done.json").read_text())
+    assert d["panorama"] == "game-panorama.mp4" and d["panoramaBytes"] == pano.stat().st_size and d["seconds"] == 5
+    ev = [json.loads(l) for l in capsys.readouterr().out.splitlines()]
+    for e in ev:
+        engine.validate(e, "engine-event.schema.json", "event")
+    assert [e["fraction"] for e in ev if e["event"] == "progress" and e["stage"] == "panorama"] == [0.0, 1.0]
+    assert engine.next_step(job, None).startswith("done")
+    # A rerun of the finished game: nothing is rendered, and done names the panorama.
+    st = job.state()
+    st["pitch"]["status"] = "approved"
+    job.save_state(st)
+    (job.dir / "questions.json").write_text("{}")
+    monkeypatch.setattr(engine, "check_footage", lambda j, whole=False: {})
+    monkeypatch.setattr(engine, "step", lambda *a, **k: (_ for _ in ()).throw(AssertionError("rendered again")))
+    assert engine.run(job, None) == engine.EXIT_OK
+    ev = [json.loads(l) for l in capsys.readouterr().out.splitlines()]
+    assert ev[-1]["event"] == "done" and ev[-1]["panoramaOutput"] == str(pano)
+    assert {"step": "panorama", "status": "skipped"}.items() <= ev[-2].items()
+
+
+@pytest.mark.skipif(__import__("shutil").which(engine.accel.ffmpeg()) is None, reason="needs ffmpeg")
+def test_a_panorama_the_run_already_joined_is_only_checked(tmp_path, monkeypatch, capsys):
+    """fullgame.py --panorama wrote it beside the game (or the game video was made again and the
+    panorama kept): nothing is rendered, and a panorama of the wrong length is not taken."""
+    job = make_job(tmp_path)
+    job.height, job.panorama = 1080, True
+    monkeypatch.setattr(engine, "game_seconds", lambda j: 3.0)
+    monkeypatch.setattr(engine, "check_disk", lambda j: None)
+    out = job.rec / "fullgame"
+    (out / "pieces").mkdir(parents=True)
+    (out / "pieces" / "pano_00.mp4").write_bytes(b"a piece")
+    tiny_video(out / "game.mp4")
+    tiny_video(out / "game-panorama.mp4")
+    (out / "done.json").write_text(json.dumps({"output": "game.mp4"}))
+    monkeypatch.setattr(engine, "step", lambda *a, **k: (_ for _ in ()).throw(AssertionError("rendered again")))
+    assert engine.panorama_whole(job)
+    assert engine.panorama_copy(job, out / "game.mp4") == {"panoramaOutput": str(out / "game-panorama.mp4")}
+    assert not (out / "pieces").exists()
+    # Too short for the game: not this game's panorama.
+    tiny_video(out / "game-panorama.mp4", seconds=1)
+    assert not engine.panorama_whole(job)
+
+
+def test_a_panorama_that_fails_keeps_the_game(tmp_path, monkeypatch, capsys):
+    job = make_job(tmp_path)
+    job.height, job.panorama = 1080, True
+    monkeypatch.setattr(engine, "game_seconds", lambda j: 3.0)
+    monkeypatch.setattr(engine, "check_disk", lambda j: None)
+    out = job.rec / "fullgame"
+    out.mkdir()
+    (out / "game.mp4").write_bytes(b"x")
+    (out / "done.json").write_text(json.dumps({"output": "game.mp4"}))
+
+    def fails(j, name, args, **kw):
+        raise engine.Failed("panorama_failed", "panorama failed (exit 1)")
+
+    monkeypatch.setattr(engine, "step", fails)
+    with pytest.raises(engine.Failed) as e:
+        engine.panorama_copy(job, out / "game.mp4")
+    assert e.value.code == "panorama_failed" and "game.mp4 is finished and kept" in e.value.message
+    assert (out / "game.mp4").exists() and "panorama" not in json.loads((out / "done.json").read_text())
+
+
 def test_a_finished_game_isnt_rendered_again(tmp_path, monkeypatch, capsys):
     job = footage_job(tmp_path)
     st = job.state()

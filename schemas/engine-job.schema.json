@@ -34,6 +34,11 @@
           "type": "boolean",
           "default": false,
           "description": "With height 1080: also write game-youtube.mp4 beside game.mp4, the same video scaled up to 1440p. YouTube serves a 1440p upload with a better codec and a much higher bitrate than a 1080p one; game.mp4 stays the smaller file to keep and play. About half an hour and 23 GB more for 100 minutes. Ignored at height 1440, where game.mp4 is that file."
+        },
+        "panorama": {
+          "type": "boolean",
+          "default": false,
+          "description": "Also write game-panorama.mp4 beside game.mp4: the whole field, everything either phone sees, as one fixed equirectangular view (about 4000 x 1500, H.264, the game's sound) for a viewer to pan and zoom in. game-panorama.json says what the frame covers (yawDeg, pitchDeg, pxPerDeg). Rendered beside the follow view from the same frames; asking for it after the game is done makes just that file. About 30 GB more for 100 minutes."
         }
       }
     },

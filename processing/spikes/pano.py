@@ -6,12 +6,13 @@
     uv run processing/spikes/pano.py footage/rec8 0 600 60          # segment 0, from 600 s, 60 s
     uv run processing/spikes/pano.py footage/rec8 0 600 60 --youtube  # and a copy YouTube plays as 360 video
 
-follow.py with the virtual camera swapped for a fixed equirectangular
-view: its cameras, exposure gain and pass A's per-frame seam are used as
-they are, the planned path is not (so no ball, roles or pitch files are
-needed), and pass B samples both phones' full-resolution frames. Like
-follow.py it rewrites <recording>/follow/background.jpg and
-detections.jpg on the way.
+follow.py with aim "pano": its cameras, exposure gain and pass A's
+per-frame seam as they are, no path planned (so no ball, roles or pitch
+files are needed), and pass B samples both phones' full-resolution frames
+into a fixed equirectangular view (gpu.PanoRenderer). Like any follow.py
+run it rewrites the recording's follow/background.jpg and detections.jpg
+on the way. A whole game's panorama is fullgame.py --panorama, which
+renders it beside the follow view from the same frames.
 
 Writes <recording>/pano/pano_<segment>_<start>_<seconds>.mp4 (H.264, no
 audio) and a .json beside it with the view's extent in degrees. The frame
@@ -19,7 +20,7 @@ is the box around both phones' views, black where neither sees.
 
 PANO_PX_PER_DEG (default 7680 / 360, an 8K sphere's density: the phones
 have ~26 px/deg at the centre of the frame) and PANO_BITRATE (default
-60M) change the render.
+40M) change the render (follow.py reads them).
 
 --youtube also writes ..._360.mp4: the panorama at its own angles on a
 whole 360 x 180 degree equirectangular frame, HEVC, tagged with Google's
@@ -38,16 +39,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-import numpy as np
-import torch
-
 import accel
 import follow
-import gpu
 import recpaths
 
-PX_PER_DEG = float(os.environ.get("PANO_PX_PER_DEG", 7680 / 360))
-BITRATE = os.environ.get("PANO_BITRATE", "60M")
 SPHERE_BITRATE = "100M"  # asked of the hardware HEVC encoder; a mostly black frame takes less
 SPHERICAL_UUID = bytes.fromhex("ffcc8263f8554a938814587a02521fdd")
 SPHERICAL_XML = (b'<?xml version="1.0"?><rdf:SphericalVideo\n'
@@ -58,39 +53,6 @@ SPHERICAL_XML = (b'<?xml version="1.0"?><rdf:SphericalVideo\n'
                  b'<GSpherical:StitchingSoftware>OpenSportsBall</GSpherical:StitchingSoftware>'
                  b'<GSpherical:ProjectionType>equirectangular</GSpherical:ProjectionType>'
                  b'</rdf:SphericalVideo>')
-
-view: dict = {}  # the panorama's extent and size, set once pass A knows what the phones see
-
-
-def fixed_view(rec, out, seg, start, dets, extent, aim, features, alone, main_yaw, cm):
-    """In place of follow.plan_path: sizes the render to the whole extent.
-    The path it returns is not used (PanoRenderer ignores it)."""
-    y0, y1, p0, p1 = (float(np.degrees(v)) for v in extent)
-    w = int((y1 - y0) * PX_PER_DEG) // 8 * 8
-    h = int((p1 - p0) * PX_PER_DEG) // 8 * 8
-    # The view is centred on the extent; the few pixels lost to rounding come off both sides.
-    yc, pc = (y0 + y1) / 2, (p0 + p1) / 2
-    view.update(pxPerDeg=PX_PER_DEG, width=w, height=h,
-                yawDeg=[yc - w / 2 / PX_PER_DEG, yc + w / 2 / PX_PER_DEG],
-                pitchDeg=[pc - h / 2 / PX_PER_DEG, pc + h / 2 / PX_PER_DEG])
-    follow.OUT_W, follow.OUT_H = w, h
-    follow.PIECE_RATE = {h: (BITRATE, None)}
-    os.environ.pop("OSB_RENDER_HEIGHT", None)
-    print(f"panorama: yaw {y0:.1f}..{y1:.1f}, pitch {p0:.1f}..{p1:.1f} deg, {w} x {h} at {PX_PER_DEG:.2f} px/deg",
-          flush=True)
-    z = np.zeros(len(dets))
-    return z, z, z
-
-
-class PanoRenderer(gpu.ViewRenderer):
-    """ViewRenderer whose output pixels are equal steps of yaw and pitch."""
-
-    def directions(self, yaw, pitch, hfov):
-        step = np.radians(1 / view["pxPerDeg"])
-        ya = np.radians(sum(view["yawDeg"]) / 2) + self.u * step
-        pa = np.radians(sum(view["pitchDeg"]) / 2) + self.v * step
-        return torch.stack([torch.sin(ya) * torch.cos(pa), torch.sin(pa), torch.cos(ya) * torch.cos(pa)], -1)
-
 
 def tag_spherical(src: Path, dst: Path) -> None:
     """Copies an MP4 with the spherical `uuid` box added to its video
@@ -156,18 +118,13 @@ def sphere(clip: Path, meta: dict) -> Path:
 
 
 def main(rec: Path, seg: int, start: float, seconds: float, youtube: bool) -> None:
-    follow.plan_path = fixed_view
-    gpu.ViewRenderer = PanoRenderer
-    follow.main(rec, seg, start, seconds, "pano")
     out = recpaths.out(rec) / "pano"
-    out.mkdir(exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
     clip = out / f"pano_{seg}_{start:g}_{seconds:g}.mp4"
-    shutil.move(recpaths.out(rec) / "follow" / "follow_pano.mp4", clip)
-    meta = {"segment": seg, "startS": start, "seconds": seconds, **view}
-    clip.with_suffix(".json").write_text(json.dumps(meta, indent=1) + "\n")
-    print(f"wrote {clip}")
+    os.environ["OSB_PANO"] = str(clip)
+    follow.main(rec, seg, start, seconds, "pano")
     if youtube:
-        print(f"wrote {sphere(clip, meta)}")
+        print(f"wrote {sphere(clip, json.loads(clip.with_suffix('.json').read_text()))}")
 
 
 if __name__ == "__main__":
