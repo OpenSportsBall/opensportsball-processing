@@ -2540,14 +2540,32 @@ infrastructure work is tracked in the main repo's `docs/BACKLOG.md`.
         player does, a CSS crop can't. Phones need a lighter copy than
         60 Mbit/s H.264 (HEVC at 15-20 Mbit/s, unmeasured); wider than
         4K needs HEVC/AV1 or tiles.
-      - The render: audio (none today); a clean rectangle instead of the
-        scalloped black edges; straight to 8K instead of a re-encode for
-        the 360 copy; a level horizon from the pitch map; what to show
-        where Secondary has no footage (rec8's second half is Main
-        alone); crossing chunks for a whole game.
-      - Cost: a second render and encode per game (pass B alone ~3.5x
-        real time on the Mac at this size, unmeasured in the cloud), and
-        ~40 GB per 90 min at 60 Mbit/s to store and serve.
+      - The render: a clean rectangle instead of the scalloped black
+        edges; straight to 8K instead of a re-encode for the 360 copy; a
+        level horizon from the pitch map; what to show where Secondary
+        has no footage (rec8's second half is Main alone: black on
+        Secondary's side today).
+      - Cost in the cloud (unmeasured), and ~30 GB per 100 min at
+        40 Mbit/s to store and serve.
+      Built since (2026-11-30): the whole game's panorama as an engine
+      output. The job's `output.panorama` (a switch in the Mac app's
+      Settings) writes `fullgame/game-panorama.mp4` with the game's sound
+      and `game-panorama.json` (what the frame covers). `fullgame.py
+      --panorama` renders it in follow.py's pass B beside the follow
+      view, from the same frames and seams (`OSB_PANO`,
+      `gpu.PanoRenderer`); `--panorama-only` renders it alone for a game
+      already done (follow.py's aim "pano": pass A and the panorama, no
+      ball stage). The view never moves, so its sampling grids are worked
+      out once: 106 -> 22-40 ms a frame on the Mac. On rec8, 60 s chunks
+      from 10:00: beside the follow view the panorama added 21.8 ms a
+      frame to pass B (follow's own render 52.4), so roughly 0.7x real
+      time more; alone a chunk took 2.8-3.1 min (pass A 80 s of video, the
+      render 30 ms and encoder 13.5 ms a frame), about 2.3x real time
+      for 10-minute chunks by that. 40 Mbit/s asked gave 40.4 (303 MB a
+      minute). Two chunks joined to 120.0 s with sound. Not run: a whole
+      game, the engine's `run` with the option on real footage (its
+      tests stand in for fullgame.py), an NVIDIA GPU, and the cloud job,
+      which uploads only game.mp4.
       - Whether it replaces the "low-resolution full-field panorama"
         output in the READMEs and the main repo's `docs/PLAN.md`, or the
         follow cam's path is offered as the default view inside it.

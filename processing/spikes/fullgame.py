@@ -9,6 +9,7 @@
 
     uv run processing/spikes/fullgame.py footage/rec3 [--start 0 | --start-segment N] [--chunk 600] [--max-chunks N] [--out fullgame]
                                                       [--features goalkick,goalframe,unsure,ball,goalin,ballhold] [--height 1440 | 1080]
+                                                      [--panorama | --panorama-only]
 
 Each chunk of the game (on Main's clock from segment 0; the readers run
 on across segment switches) goes through ballwin.py (ball candidates,
@@ -29,6 +30,14 @@ are, straight into game.mp4 (no video.mp4 then). Elsewhere, or with OSB_RENDER_H
 and the join scales them up, which decodes and encodes the whole game
 again (~26 min for a 95 min game; accel.render_height). Pieces left by an
 earlier run decide it for the run that carries on from them.
+
+--panorama also renders the whole field (follow.py's OSB_PANO: a fixed
+equirectangular view of everything either phone sees, from the same frames
+and seams as the follow view) and joins it with the same sound into
+<recording>/<out>/game-panorama.mp4, with game-panorama.json saying what
+the frame covers. --panorama-only makes just that file, for a game that
+is already rendered: no ball stage, each chunk through follow.py's aim
+"pano". A chunk whose panorama piece exists is skipped either way.
 
 Logs: <recording>/<out>/logs/, with each chunk's camera log and path
 (camlog_NN.txt, path_NN.json; score a path with playeval.py).
@@ -58,14 +67,15 @@ PIECE_H = accel.RENDER_H  # follow.py's render height unless the game is higher 
 UPLOAD_BITRATE = {1440: "45M"}  # hardware H.264 lands at ~2/3 of this (~31 Mbit/s)
 
 
-def run(cmd: list[str], log: Path, done_file: Path | None = None, grace_s: float = 180.0) -> int:
+def run(cmd: list[str], log: Path, done_file: Path | None = None, grace_s: float = 180.0,
+        env: dict | None = None) -> int:
     """Runs `cmd`, logging to `log`. If `done_file` appears and the process
     then lingers for `grace_s` (teardown hangs have happened), it is killed
     and counted as done."""
     with log.open("a") as f:
         f.write(f"\n$ {' '.join(cmd)}\n")
         f.flush()
-        proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, env=None if env is None else {**os.environ, **env})
         seen = None
         while proc.poll() is None:
             time.sleep(5)
@@ -97,7 +107,12 @@ def main() -> None:
                     help="also append progress as JSON lines here (engine.py reads them; see schemas/engine-events)")
     ap.add_argument("--height", type=int, default=1440, choices=(PIECE_H, *UPLOAD_BITRATE),
                     help="game.mp4's height: 1440 (the default) is for YouTube, which serves it much better than 1080")
+    ap.add_argument("--panorama", action="store_true",
+                    help="also write game-panorama.mp4: the whole field, rendered beside the follow view")
+    ap.add_argument("--panorama-only", action="store_true",
+                    help="write only game-panorama.mp4 (the game itself is rendered already, or not wanted)")
     a = ap.parse_args()
+    a.panorama = a.panorama or a.panorama_only
     rec = a.rec
     manifest = json.loads((rec / "manifest.json").read_text())
     devs = {d["role"]: d for d in manifest["devices"]}
@@ -128,11 +143,15 @@ def main() -> None:
         with ev_lock, a.events.open("a") as f:
             f.write(json.dumps(e) + "\n")
 
-    event(event="plan", chunks=len(chunks), chunkS=a.chunk, gameS=round(total - a.start, 1),
-          done=[k for k in range(len(chunks)) if (out / "pieces" / f"piece_{k:02d}.mp4").exists()])
-
     def piece(k):
         return out / "pieces" / f"piece_{k:02d}.mp4"
+
+    def pano(k):
+        return out / "pieces" / f"pano_{k:02d}.mp4"
+
+    event(event="plan", chunks=len(chunks), chunkS=a.chunk, gameS=round(total - a.start, 1),
+          done=[k for k in range(len(chunks)) if piece(k).exists()],
+          **({"panoDone": [k for k in range(len(chunks)) if pano(k).exists()]} if a.panorama else {}))
 
     def cands(start, seconds):
         return recpaths.cache(rec) / "detect" / f"ball_0_{start:g}_{seconds:g}.win.json"
@@ -148,7 +167,7 @@ def main() -> None:
     os.environ["OSB_RENDER_HEIGHT"] = str(render_h)
     print(f"pieces rendered {render_h}p{' (as the pieces already made)' if made else ''}, game.mp4 {a.height}p", flush=True)
 
-    if "roles" in a.features and not a.teams:
+    if not a.panorama_only and "roles" in a.features and not a.teams:
         sys.exit("--teams <set> is needed for the roles feature (teams.py), or drop roles from --features")
 
     failed = []
@@ -185,9 +204,32 @@ def main() -> None:
                 failed.append(("ball", k))
                 stop.set()
 
+    def pano_chunk(k, start, seconds) -> bool:
+        """The panorama piece of a chunk whose follow piece is there already, or isn't wanted."""
+        t0 = time.time()
+        part = pano(k).with_suffix(".part.mp4")
+        event(event="start", stage="pano", chunk=k)
+        log = out / "logs" / f"pano_{k:02d}.log"
+        rc = run([*accel.python_cmd(), str(HERE / "follow.py"), str(rec), "0", f"{start:g}", f"{seconds:g}", "pano"],
+                 log, env={"OSB_PANO": str(part)})
+        ok = rc == 0 and part.exists()
+        if ok:
+            part.rename(pano(k))
+            print(f"panorama chunk {k}: ok in {(time.time() - t0) / 60:.1f} min -> {pano(k).name}", flush=True)
+        else:
+            failed.append(("pano", k))
+            stop.set()
+            print(f"panorama chunk {k}: FAILED rc={rc}", flush=True)
+        event(event="chunk", stage="pano", chunk=k, ok=ok, seconds=round(time.time() - t0, 1),
+              **({} if ok else {"log": str(log)}))
+        return ok
+
     def follow_worker():
         for k, (start, seconds) in enumerate(chunks):
-            if piece(k).exists():
+            if piece(k).exists() or a.panorama_only:
+                # Only the panorama may be missing (asked for after the piece was made).
+                if a.panorama and not pano(k).exists() and not pano_chunk(k, start, seconds):
+                    return
                 continue
             while not cands(start, seconds).exists() or (a.teams and not roles_file(start, seconds).exists()):
                 if stop.is_set():
@@ -197,10 +239,14 @@ def main() -> None:
             else:
                 t0 = time.time()
                 event(event="start", stage="follow", chunk=k)
+                part = pano(k).with_suffix(".part.mp4")
                 rc = run([*accel.python_cmd(), str(HERE / "follow.py"), str(rec), "0", f"{start:g}", f"{seconds:g}",
-                          "play", a.features], out / "logs" / f"follow_{k:02d}.log")
+                          "play", a.features], out / "logs" / f"follow_{k:02d}.log",
+                         env={"OSB_PANO": str(part)} if a.panorama and not pano(k).exists() else None)
                 src = recpaths.out(rec) / "follow" / f"follow_{tag}.mp4"
-                if rc == 0 and src.exists():
+                if rc == 0 and src.exists() and (not a.panorama or pano(k).exists() or part.exists()):
+                    if part.exists():
+                        part.rename(pano(k))  # before the piece: a piece then always has its panorama
                     src.rename(piece(k))
                     cl = recpaths.out(rec) / "follow" / "camlog.txt"
                     if cl.exists():
@@ -218,10 +264,51 @@ def main() -> None:
                     event(event="chunk", stage="follow", chunk=k, ok=False, seconds=round(time.time() - t0, 1),
                           log=str(out / "logs" / f"follow_{k:02d}.log"))
 
-    tb = threading.Thread(target=ball_worker)
+    tb = threading.Thread(target=(lambda: None) if a.panorama_only else ball_worker)
     tf = threading.Thread(target=follow_worker)
     t0 = time.time()
     tb.start(); tf.start(); tb.join(); tf.join()
+    log = out / "logs" / "concat.log"
+    alst = out / "audio.txt"
+    video_s = sum(seconds for _, seconds in chunks)
+
+    def sound_input() -> list[str]:
+        """Main's audio for the chunks rendered (its segments are back to back), as ffmpeg input.
+        Cut to the video's length here: with --max-chunks the video is only part of the game, and
+        -shortest alone has left all of the sound in (ffmpeg 6.1, copied audio: a 30 min video came
+        out 100 min long)."""
+        alst.write_text("".join(f"file '{(rec / s['objectKey']).resolve()}'\n" for s in devs["main"]["segments"]))
+        run([accel.ffmpeg(), "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(alst), "-vn", "-c:a", "copy",
+             str(out / "audio.m4a")], log)
+        return ["-ss", f"{a.start:g}", "-t", f"{video_s:g}", "-i", str(out / "audio.m4a")]
+
+    def join_panorama() -> int:
+        """game-panorama.mp4 from the panorama pieces as they are, with the game's sound."""
+        if not all(pano(k).exists() for k in range(len(chunks))):
+            return 1
+        plst = out / "pano.txt"
+        plst.write_text("".join(f"file '{pano(k).resolve()}'\n" for k in range(len(chunks))))
+        part = out / "game-panorama.part.mp4"
+        rc = run([accel.ffmpeg(), "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(plst), *sound_input(),
+                  "-map", "0:v", "-map", "1:a", "-c", "copy", "-shortest", str(part)], log)
+        if rc == 0:
+            part.replace(out / "game-panorama.mp4")
+            meta = pano(0).with_suffix(".part.json")
+            if meta.exists():  # what the frame covers: the same for every chunk (one mount, one calibration)
+                m = json.loads(meta.read_text())
+                (out / "game-panorama.json").write_text(json.dumps(
+                    {k: m[k] for k in ("pxPerDeg", "width", "height", "yawDeg", "pitchDeg")}, indent=1) + "\n")
+        return rc
+
+    if a.panorama_only:
+        rc = join_panorama()
+        print(f"{'done' if rc == 0 else 'panorama FAILED'}: {out / 'game-panorama.mp4'} in "
+              f"{(time.time() - t0) / 3600:.1f} h", flush=True)
+        event(event="done" if rc == 0 else "failed", output=str(out / "game-panorama.mp4"),
+              seconds=round(time.time() - t0, 1),
+              **({} if rc == 0 else {"failures": [{"stage": s, "chunk": k} for s, k in failed]
+                                     or [{"stage": "mux", "chunk": None}]}))
+        sys.exit(0 if rc == 0 else 1)
     if not all(piece(k).exists() for k in range(len(chunks))):
         print(f"not all pieces made (failures: {failed}); fix and rerun to resume", flush=True)
         event(event="failed", failures=[{"stage": s, "chunk": k} for s, k in failed])
@@ -240,7 +327,6 @@ def main() -> None:
     direct = render_h == a.height
     lst = out / "pieces.txt"
     lst.write_text("".join(f"file '{piece(k).resolve()}'\n" for k in range(len(chunks))))
-    log = out / "logs" / "concat.log"
     t_join = time.time()
     if direct:
         (out / "video.mp4").unlink(missing_ok=True)  # an earlier run's: not this game's video any more
@@ -249,15 +335,7 @@ def main() -> None:
         run([accel.ffmpeg(), "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy",
              str(out / "video.mp4")], log)
         joined = ["-i", str(out / "video.mp4")]
-    alst = out / "audio.txt"
-    alst.write_text("".join(f"file '{(rec / s['objectKey']).resolve()}'\n" for s in devs["main"]["segments"]))
-    run([accel.ffmpeg(), "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(alst), "-vn", "-c:a", "copy",
-         str(out / "audio.m4a")], log)
-    # The sound is cut to the video's length here: with --max-chunks the video
-    # is only part of the game, and -shortest alone has left all of the sound
-    # in (ffmpeg 6.1, copied audio: a 30 min video came out 100 min long).
-    video_s = sum(seconds for _, seconds in chunks)
-    sound = ["-ss", f"{a.start:g}", "-t", f"{video_s:g}", "-i", str(out / "audio.m4a")]
+    sound = sound_input()
 
     def mux(decode: list[str], video: list[str]) -> int:
         return run([accel.ffmpeg(), "-v", "error", "-y", *decode, *joined, *sound,
@@ -286,6 +364,9 @@ def main() -> None:
           f" ({'joined as they are' if direct else f'scaled up from {render_h}p'})", flush=True)
     print(f"{'done' if rc == 0 else 'mux FAILED'}: {out / 'game.mp4'} ({a.height}p) in {(time.time() - t0) / 3600:.1f} h",
           flush=True)
+    if rc == 0 and a.panorama and join_panorama():
+        # The game is done all the same; --panorama-only makes the panorama again from its pieces.
+        print("the panorama wasn't joined: run again with --panorama-only", flush=True)
     event(event="done" if rc == 0 else "failed", output=str(out / "game.mp4"), seconds=round(time.time() - t0, 1),
           **({} if rc == 0 else {"failures": [{"stage": "mux", "chunk": None}]}))
     sys.exit(0 if rc == 0 else 1)

@@ -156,33 +156,42 @@ class ViewRenderer:
         y = torch.linalg.cross(z, x)
         return (self.u / f)[..., None] * x + (self.v / f)[..., None] * y + z
 
+    def _up(self, x):  # coarse (h, w[, c]) -> full resolution, channels last
+        x = x if x.dim() == 3 else x[..., None]
+        return F.interpolate(x.permute(2, 0, 1)[None].float(), size=(self.oh, self.ow), mode="bilinear",
+                             align_corners=False)[0].permute(1, 2, 0)
+
+    def geometry(self, yaw, pitch, hfov, rows: int):
+        """Everything about a view that the frame's seam doesn't change: each
+        coarse cell's yaw, the two seam rows (of `rows`) it lies between and
+        how far between them, and per phone the sampling grid and the pixels
+        that phone sees. A view that never moves has the same geometry every
+        frame (pano.py keeps it)."""
+        d = self.directions(yaw, pitch, hfov)
+        vy = torch.atan2(d[..., 0], d[..., 2])
+        vp = torch.atan2(d[..., 1], torch.hypot(d[..., 0], d[..., 2]))
+        idx = ((vp - self.r0) / self.rstep).clamp(0, rows - 1.001)
+        i0 = idx.floor().long()
+        t = idx - i0
+        cams = []
+        for cam in self.cams:
+            px, py, ok = cam.project(d)
+            full = self._up(torch.stack([px, py, ok.float()], -1))
+            cams.append((cam.grid(full[..., 0], full[..., 1]), full[..., 2] > 0.5))
+        return vy, i0, t, cams
+
     def render(self, frames, yaw, pitch, hfov, seam: torch.Tensor, on_gpu: bool = False):
         """`frames`: NV12 planes per phone; `seam`: seam yaw per panorama
         row. Returns one NV12 output frame (flat uint8), still on the GPU
         if `on_gpu`."""
-        d = self.directions(yaw, pitch, hfov)
-        vy = torch.atan2(d[..., 0], d[..., 2])
-        vp = torch.atan2(d[..., 1], torch.hypot(d[..., 0], d[..., 2]))
-        idx = ((vp - self.r0) / self.rstep).clamp(0, len(seam) - 1.001)
-        i0 = idx.floor().long()
-        t = idx - i0
+        vy, i0, t, cams = self.geometry(yaw, pitch, hfov, len(seam))
         off = self.sign * (vy - (seam[i0] * (1 - t) + seam[i0 + 1] * t))
-
-        size = (self.oh, self.ow)
-
-        def up(x):  # coarse (h, w[, c]) -> full resolution, channels last
-            x = x if x.dim() == 3 else x[..., None]
-            return F.interpolate(x.permute(2, 0, 1)[None].float(), size=size, mode="bilinear",
-                                 align_corners=False)[0].permute(1, 2, 0)
-
-        off = up(off)[..., 0]
+        off = self._up(off)[..., 0]
         samples, oks = [], []
-        for cam, planes, g in zip(self.cams, frames, self.gains):
-            px, py, ok = cam.project(d)
-            full = up(torch.stack([px, py, ok.float()], -1))
-            yy, uv = sample(planes, cam.grid(full[..., 0], full[..., 1]))
+        for (grid, ok), planes, g in zip(cams, frames, self.gains):
+            yy, uv = sample(planes, grid)
             samples.append(apply_gain(yy, uv, g))
-            oks.append(full[..., 2] > 0.5)
+            oks.append(ok)
         both = oks[0] & oks[1]
 
         def weights(width):
@@ -204,6 +213,44 @@ class ViewRenderer:
         uv = F.avg_pool2d(out[1][None], 2)[0].permute(1, 2, 0)  # H/2 x W/2 x 2, interleaved
         frame = torch.cat([y.reshape(-1), uv.reshape(-1)]).round().clamp(0, 255).to(torch.uint8)
         return frame if on_gpu else frame.cpu().numpy()
+
+
+class PanoRenderer(ViewRenderer):
+    """Everything either phone sees as one fixed view, its pixels equal
+    steps of yaw and pitch (equirectangular), `px_per_deg` of them a
+    degree. `extent`: (yaw0, yaw1, pitch0, pitch1) in radians, as pass A
+    finds it; the size is rounded down to a multiple of 8 and the few
+    pixels lost come off both sides. `meta` says what the frame covers."""
+
+    def __init__(self, cams, rot180, src_w, extent, px_per_deg, gains, main_right,
+                 seam_rows0, seam_step, feather, tone, dev):
+        y0, y1, p0, p1 = (float(np.degrees(v)) for v in extent)
+        w = int((y1 - y0) * px_per_deg) // 8 * 8
+        h = int((p1 - p0) * px_per_deg) // 8 * 8
+        super().__init__(cams, rot180, src_w, w, h, gains, main_right, seam_rows0, seam_step, feather, tone, dev)
+        yc, pc = (y0 + y1) / 2, (p0 + p1) / 2
+        self.ppd = px_per_deg
+        self.centre = (np.radians(yc), np.radians(pc))
+        self.meta = {"pxPerDeg": px_per_deg, "width": w, "height": h,
+                     "yawDeg": [yc - w / 2 / px_per_deg, yc + w / 2 / px_per_deg],
+                     "pitchDeg": [pc - h / 2 / px_per_deg, pc + h / 2 / px_per_deg]}
+        self._kept = None
+
+    def directions(self, yaw=None, pitch=None, hfov=None):
+        step = np.radians(1 / self.ppd)
+        ya = self.centre[0] + self.u * step
+        pa = self.centre[1] + self.v * step
+        return torch.stack([torch.sin(ya) * torch.cos(pa), torch.sin(pa), torch.cos(ya) * torch.cos(pa)], -1)
+
+    def geometry(self, yaw, pitch, hfov, rows):
+        # The view never moves: worked out for the first frame and kept
+        # (106 -> 40 ms a frame at 4024 x 1544 on an M-series Mac).
+        if self._kept is None:
+            self._kept = super().geometry(yaw, pitch, hfov, rows)
+        return self._kept
+
+    def render_frame(self, frames, seam: torch.Tensor, on_gpu: bool = False):
+        return self.render(frames, 0.0, 0.0, 0.0, seam, on_gpu)
 
 
 class PanoWarper:

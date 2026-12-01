@@ -67,6 +67,15 @@ keep and to play. The copy takes ~26 min and ~23 GB for 100 minutes, is
 counted in the disk check, and is made from game.mp4 alone: asking for it
 after the game is done makes just the copy.
 
+With the job's output.panorama, run also writes fullgame/game-panorama.mp4:
+the whole field as one fixed equirectangular view (everything either phone
+sees, ~4000 x 1500, the game's sound), to pan and zoom in a viewer, with
+game-panorama.json saying what the frame covers. fullgame.py renders it
+beside the follow view from the same frames and seams (--panorama). Asked
+for after the game is done, it is rendered alone, chunk by chunk, with no
+ball stage (--panorama-only); a stopped run carries on from the chunks
+made. ~30 GB for 100 minutes, counted in the disk check with its pieces.
+
 prepare and run check every segment file against the manifest's size and
 SHA-256 (footage_corrupt: download it again); a file is hashed once, then
 remembered by its size and modification time (engine/verified.json).
@@ -181,6 +190,8 @@ GAME_BPS = {1080: PIECE_BPS, 1440: 33e6 / 8}  # game.mp4: fullgame asks 45 Mbit/
 YOUTUBE_H = 1440              # the YouTube copy: the least height YouTube serves as VP9 at its higher bitrate
 YOUTUBE_NAME = "game-youtube.mp4"
 YOUTUBE_BITRATE = "45M"       # as fullgame.UPLOAD_BITRATE: hardware H.264 lands at ~2/3 of it
+PANO_NAME = "game-panorama.mp4"
+PANO_BPS = 40e6 / 8           # the panorama: follow.PANO_BITRATE (60M asked gave 60.5 on rec8; 40M not measured over a game)
 DISK_MARGIN = 3e9             # free space kept beyond the estimate (logs, caches, the OS)
 LENGTH_TOLERANCE = 0.02       # game.mp4 within 2% of the rendered chunks before the intermediates go
 HELD_OUT_SHARE = 0.25         # ball sets: the last quarter of every chunk is held out for testing (holdout.py)
@@ -230,6 +241,7 @@ class Job:
         self.height = j.get("output", {}).get("height", 1440)
         # A 1440p game.mp4 is the YouTube file already: no second one then.
         self.youtube_copy = bool(j.get("output", {}).get("youtubeCopy", False)) and self.height < YOUTUBE_H
+        self.panorama = bool(j.get("output", {}).get("panorama", False))
         self.chunk_s = float(o.get("chunkS", 600))
         self.max_chunks = int(o.get("maxChunks", 0))
         self.sample = o.get("sample")       # {"segment", "startS", "seconds"}: where pitch and kits are fitted
@@ -797,6 +809,8 @@ def next_step(job: Job, st: dict | None) -> str:
     if (job.rec / "fullgame" / "game.mp4").exists() and (job.rec / "fullgame" / "done.json").exists():
         if job.youtube_copy and youtube_made(job) is None:
             return f"osb-engine run {job_arg} (the game video is written; this makes its YouTube copy, about half an hour)"
+        if job.panorama and panorama_made(job) is None:
+            return f"osb-engine run {job_arg} (the game video is written; this makes its panorama, hours)"
         return "done: the game video is written"
     if not (job.dir / "questions.json").exists():
         return f"osb-engine prepare {job_arg}"
@@ -957,7 +971,8 @@ def run(job: Job, answers: dict | None) -> int:
         d = json.loads(done_mark.read_text())
         emit("step", step="game", status="skipped")
         yt = youtube_copy(job, out / "game.mp4")
-        emit("done", output=str(out / "game.mp4"), **yt, seconds=d.get("seconds", 0), **ball_share(job))
+        pn = panorama_copy(job, out / "game.mp4")
+        emit("done", output=str(out / "game.mp4"), **yt, **pn, seconds=d.get("seconds", 0), **ball_share(job))
         return EXIT_OK
     check_disk(job)
     kit_steps(job)
@@ -987,7 +1002,8 @@ def run(job: Job, answers: dict | None) -> int:
                     report_ball()
                 elif e["event"] == "chunk":
                     if e["ok"]:
-                        prog[e["stage"]].add(e["chunk"])
+                        if e["stage"] in ("ball", "follow"):  # a panorama piece made alone is neither
+                            prog[e["stage"]].add(e["chunk"])
                     else:
                         prog["fail"] = prog["fail"] or e  # the first; the rest follow from it
                     report(force=True)
@@ -1024,6 +1040,8 @@ def run(job: Job, answers: dict | None) -> int:
             "--chunk", f"{job.chunk_s:g}", "--height", str(job.height)]
     if job.max_chunks:
         args += ["--max-chunks", str(job.max_chunks)]
+    if job.panorama and not panorama_whole(job):  # a game made again keeps the panorama it has
+        args += ["--panorama"]
     game = job.rec / "fullgame" / "game.mp4"
     try:
         step(job, "game", args, watch=watch)
@@ -1037,7 +1055,8 @@ def run(job: Job, answers: dict | None) -> int:
     secs = round(time.time() - prog["start"], 1)
     finish_output(job, game, secs)
     yt = youtube_copy(job, game)
-    emit("done", output=str(game), **yt, seconds=round(time.time() - prog["start"], 1), **ball_share(job))
+    pn = panorama_copy(job, game)
+    emit("done", output=str(game), **yt, **pn, seconds=round(time.time() - prog["start"], 1), **ball_share(job))
     return EXIT_OK
 
 
@@ -1053,10 +1072,14 @@ def planned_chunks(job: Job) -> list[float]:
 
 def disk_needed(job: Job) -> float:
     """Bytes run still has to write: the pieces not made yet, their join (video.mp4) and game.mp4,
-    all on disk together at the end, and the YouTube copy if the job asks for one. For a finished
-    game, only a copy that is still to be made."""
+    all on disk together at the end, and the YouTube copy and the panorama (its pieces not made
+    yet, and their join) if the job asks for them. For a finished game, only what of those is
+    still to be made."""
     chunks = planned_chunks(job)
     copy = sum(chunks) * GAME_BPS[YOUTUBE_H] if job.youtube_copy and youtube_made(job) is None else 0.0
+    if job.panorama and panorama_made(job) is None and not panorama_whole(job):
+        pp = job.rec / "fullgame" / "pieces"
+        copy += (sum(chunks) + sum(s for k, s in enumerate(chunks) if not (pp / f"pano_{k:02d}.mp4").exists())) * PANO_BPS
     if (job.rec / "fullgame" / "done.json").exists() and (job.rec / "fullgame" / "game.mp4").exists():
         return copy
     pieces = job.rec / "fullgame" / "pieces"
@@ -1595,6 +1618,111 @@ def youtube_copy(job: Job, game: Path) -> dict:
     return {"youtubeOutput": str(copy)}
 
 
+def panorama_made(job: Job) -> Path | None:
+    """The finished panorama, if there is one (done.json names it once it is checked)."""
+    out = job.rec / "fullgame"
+    try:
+        named = json.loads((out / "done.json").read_text()).get("panorama")
+    except (OSError, json.JSONDecodeError):
+        return None
+    return out / named if named and (out / named).exists() else None
+
+
+def panorama_whole(job: Job) -> bool:
+    """game-panorama.mp4 is there and as long as the game's chunks. It has no ball, players or
+    camera path in it, so one left by an earlier run is still this game's when the game video is
+    made again."""
+    pano = job.rec / "fullgame" / PANO_NAME
+    if not pano.exists():
+        return False
+    got, want = video_seconds(pano), sum(planned_chunks(job))
+    return got is not None and abs(got - want) <= LENGTH_TOLERANCE * want
+
+
+def panorama_copy(job: Job, game: Path) -> dict:
+    """The job's panorama of a finished game: game-panorama.mp4, as long as game.mp4. The run that
+    made the game has usually written it (fullgame.py --panorama) and it is only checked here;
+    otherwise (asked for afterwards, or its join failed) fullgame.py --panorama-only renders the
+    chunks that have no panorama piece and joins them. Then its pieces go, unless kept.
+    {"panoramaOutput": its path} for the done event; {} when the job asks for none."""
+    if not job.panorama:
+        return {}
+    made = panorama_made(job)
+    if made is not None:
+        emit("step", step="panorama", status="skipped")
+        return {"panoramaOutput": str(made)}
+    out, t0 = game.parent, time.time()
+    pano, done_mark = out / PANO_NAME, out / "done.json"
+    if not panorama_whole(job):
+        check_disk(job)
+        events = job.dir / "events.jsonl"
+        seen = [events.stat().st_size if events.exists() else 0]
+        prog = {"chunks": 0, "done": set(), "before": 0, "start": time.time(), "last": 0.0, "fail": None}
+
+        def report(force=False):
+            n = prog["chunks"]
+            if not n or (not force and time.time() - prog["last"] < HEARTBEAT_S):
+                return
+            prog["last"] = time.time()
+            this_run = len(prog["done"]) - prog["before"]
+            el = time.time() - prog["start"]
+            emit("progress", stage="panorama", fraction=round(len(prog["done"]) / n, 4), chunks=n, elapsedS=round(el),
+                 etaS=round(el / this_run * (n - len(prog["done"]))) if this_run > 0 else None)
+
+        def watch(proc):
+            if not events.exists():
+                return
+            with events.open() as f:
+                f.seek(seen[0])
+                for line in f:
+                    if not line.endswith("\n"):
+                        break
+                    seen[0] += len(line.encode())
+                    e = json.loads(line)
+                    if e["event"] == "plan":
+                        prog["chunks"], prog["done"] = e["chunks"], set(e.get("panoDone", []))
+                        prog["before"] = len(prog["done"])
+                        report(force=True)
+                    elif e["event"] == "chunk" and e["stage"] == "pano":
+                        if e["ok"]:
+                            prog["done"].add(e["chunk"])
+                        else:
+                            prog["fail"] = prog["fail"] or e
+                        report(force=True)
+            report()
+
+        args = ["fullgame.py", str(job.rec), "--panorama-only", "--events", str(events), "--chunk", f"{job.chunk_s:g}"]
+        if job.max_chunks:
+            args += ["--max-chunks", str(job.max_chunks)]
+        try:
+            step(job, "panorama", args, watch=watch)
+        except Failed as f:
+            e = prog["fail"]
+            if e and e.get("log"):
+                f.log = Path(e["log"])
+            f.message = ("the panorama wasn't made" + (f" (chunk {e['chunk']} failed)" if e else "")
+                         + "; game.mp4 is finished and kept: run again for the panorama alone")
+            raise
+        watch(None)
+        if not panorama_whole(job):
+            got = video_seconds(pano) if pano.exists() else None
+            raise Failed("panorama_failed", f"the panorama is {got if got is None else round(got)} s long, the game's "
+                         f"chunks {sum(planned_chunks(job)):.0f} s; game.mp4 is finished and kept: run again for "
+                         f"the panorama alone", job.logs / "panorama.log")
+    else:
+        emit("step", step="panorama", status="done", seconds=0)
+    if not job.keep_intermediates:
+        pieces = out / "pieces"
+        for p in [*sorted(pieces.glob("pano_*")), out / "pano.txt", out / "audio.m4a"]:
+            p.unlink(missing_ok=True)
+        if pieces.exists() and not any(pieces.iterdir()):
+            pieces.rmdir()
+    d = json.loads(done_mark.read_text())
+    d.update(panorama=PANO_NAME, panoramaBytes=pano.stat().st_size, panoramaSeconds=round(time.time() - t0, 1))
+    done_mark.write_text(json.dumps(d, indent=1))
+    return {"panoramaOutput": str(pano)}
+
+
 def status(job: Job) -> int:
     st = job.state() if job.state_path.exists() else None
     out = job.rec / "fullgame"
@@ -1603,6 +1731,7 @@ def status(job: Job) -> int:
          pending=pending_questions(st),
          pieces=len(pieces), output=str(out / "game.mp4") if (out / "game.mp4").exists() else None,
          youtubeOutput=(lambda y: str(y) if y else None)(youtube_made(job)),
+         panoramaOutput=(lambda y: str(y) if y else None)(panorama_made(job)),
          **ball_share(job, final=(out / "done.json").exists()), chunkDetails=chunk_details(job),
          **({} if (need := disk_to_free(job)) is None else {"diskNeededBytes": need}),
          next=next_step(job, st))
