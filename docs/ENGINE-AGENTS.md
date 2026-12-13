@@ -50,23 +50,35 @@ one with each phone on the left. Say which shows the pitch in one piece.
     osb-engine answer job.json cameras --left main
 
 **pitch**: `overlay` is the empty pitch with the fitted lines in red.
-Every keypoint has a close-up (`points.<name>.closeup.image`, 900 x 600):
+The points are the pitch's four corners and `halfway line near the camera`
+(any point on the halfway line, as close to the cameras as it can be
+seen). Every point has a close-up (`points.<name>.closeup.image`, 900 x 600):
 the fitted lines in red and a ring where the fit puts the point
 (`closeup.fit`, in the close-up's pixels).
 
     osb-engine answer job.json pitch --approve
     osb-engine answer job.json pitch \
         --closeup 'left corner flag=412,318' \
-        --closeup 'right 18-yard front corner=455,297' \
-        --keep 'halfway far end' --skip 'right corner flag'
+        --closeup 'far right corner flag=455,297' \
+        --keep 'halfway line near the camera' --skip 'far left corner flag'
 
 `--closeup NAME=X,Y` is the pixel of that point's close-up where the
-keypoint really is. Give at least four points spread over both ends;
-points not named are left out of the refit. The engine refits and asks
+point really is. Give all four corners where they can be seen: corners
+fix the pitch only together. A corner the fit puts outside the picture is
+offered at its edge; when one is there, or was skipped, the next round
+also lists the box and circle keypoints, which do the job without it.
+Points not named are left out of the refit. The engine refits and asks
 again with the next round, with new close-ups: approve when the lines sit
 on the paint. A wrong pitch spoils everything after it, so this is the
 question to take time over. When `approveAllowed` is false the points must
 be marked once before approving.
+
+The question's `format` says how many a side the game is taken to be
+(11v11 until told otherwise). The goals of that format size the pitch, since
+corners and a halfway line fit a pitch of any size. If the game is 9v9 or
+7v7, send `--format` with the points (`--keep` the ones that are right);
+it can't be changed by approving. `fit.sizedBy` says what sized the pitch:
+`taps`, `paint`, `goals`, or `unknown` when no goals were found.
 
 The teams are not asked about: prepare sorts the two sides, the keepers
 and the referee by kit colour itself (`teams.py`).

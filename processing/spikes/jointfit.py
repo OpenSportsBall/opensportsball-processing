@@ -394,10 +394,8 @@ def tap_residuals(model: Model, v, taps: dict, cams=None) -> np.ndarray:
     r = []
     for n, t in taps.items():
         k = 0 if t["phone"] == "main" else 1
-        if n.endswith("post base"):
-            s = -1 if n.startswith("left") else 1
-            zz = np.linspace(-pose.W / 2, pose.W / 2, 400)
-            x, y, ok = model.project(v, pose.directions(np.c_[np.full_like(zz, s * pose.L / 2), zz]), cams)[k]
+        if P.on_a_line(n):  # a post base on its goal line, the halfway point on the halfway line
+            x, y, ok = model.project(v, pose.directions(P.tap_line(pose, n)), cams)[k]
             d = np.hypot(x - t["x"], y - t["y"])
             r.append([np.min(np.where(ok, d, 1e4)) / TAP_PX])
         elif n in tg:
@@ -602,7 +600,7 @@ def fit_write(rec: Path, cm, cs, pose0: P.PitchPose, seg: int, taps: dict, table
 def tap_px(model: Model, v, taps: dict) -> dict[str, float]:
     """Each tap's error under v, px at 4K (a post base: its distance to the goal line)."""
     return {n: float(np.linalg.norm(tap_residuals(model, v, {n: t})) * TAP_PX) for n, t in taps.items()
-            if n.endswith("post base") or n in P.tap_targets(model.pose(v))}
+            if P.on_a_line(n) or n in P.tap_targets(model.pose(v))}
 
 
 def holdout_folds(names: list[str], folds: int) -> list[list[str]]:
@@ -696,8 +694,11 @@ def rough_cameras(manifest: dict, left: str, angle: float, table: dict | None) -
         f = e["f"] if e else manifest_focal(d)
         k1, k2 = (e["k1"], e["k2"]) if e else (0.0, 0.0)
         yaw = (-angle / 2) if d["role"] == left else (angle / 2)
-        o = d.get("orientation") or {}
-        R = rough_rotation(yaw, o.get("pitchDeg", -8.0), o.get("rollDeg", 0.0))
+        # The readings from the mount, not one from the hand before it (follow.mount_readings).
+        obs = follow.mount_readings(d)
+        tilt = float(np.median([o["pitchDeg"] for o in obs])) if obs else -8.0
+        roll = float(np.median([o["rollDeg"] for o in obs])) if obs else 0.0
+        R = rough_rotation(yaw, tilt, roll)
         out[d["role"]] = [float(f), follow.REF_W / 2, follow.REF_W * 9 / 32, float(k1), float(k2), R.tolist()]
     out["secondaryLensOffsetCameraHeights"] = [0.0, 0.0, 0.0]
     out["rough"] = {"left": left, "angleDeg": angle, "focal": "lens table" if table else "manifest FOV",
@@ -1075,12 +1076,11 @@ def score_dir(rec: Path, d: Path, paints) -> dict:
         e = {"phone": t["phone"], "fromFit": bool(t.get("fromFit"))}
         o, dirn = rays(k, np.array([[t["x"], t["y"]]], float))
         g = ground_xz(pose, o, dirn)[0]
-        if n.endswith("post base"):
-            s = -1 if n.startswith("left") else 1
-            zz = np.linspace(-pose.W / 2, pose.W / 2, 2000)
-            x, y, ok = project(pose.directions(np.c_[np.full_like(zz, s * pose.L / 2), zz]))[k]
+        if P.on_a_line(n):
+            line = P.tap_line(pose, n, 2000)
+            x, y, ok = project(pose.directions(line))[k]
             e["px"] = float(np.min(np.where(ok, np.hypot(x - t["x"], y - t["y"]), np.inf)))
-            e["m"] = float(abs(g[0] - s * pose.L / 2))
+            e["m"] = float(abs(g[0] - line[0, 0]))
         elif n in tg:
             x, y, ok = project(pose.directions(np.array([tg[n]])))[k]
             e["px"] = float(np.hypot(x[0] - t["x"], y[0] - t["y"])) if ok[0] else float("inf")

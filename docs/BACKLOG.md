@@ -237,6 +237,33 @@ infrastructure work is tracked in the main repo's `docs/BACKLOG.md`.
         at 0.851) and the locked stretch is as sharp as the best autofocus
         frames, corners included; the lock came only at 34.6 s of 40.
         Unverified (scratch measurements); not yet seen on a game.
+- [ ] A tripod moved mid-recording (asked 2026-11-19). The pitch is
+      fitted once, on one segment about a quarter of the way in
+      (`engine.sample_clip`), and used for the whole game. If the
+      tripod is bumped or carried, both phones turn together: the
+      sync's mount check and `refine_lines`' `mountMoved` compare the
+      phones with each other and see nothing, and every panorama angle
+      then points at other grass for the rest of the game (a 1 deg turn
+      moves the far touchline by over a metre). Nothing detects or
+      corrects it today (from reading the code and these docs; not yet
+      seen or tested on a recording).
+      - Detect: `setup_cameras` already makes a median background per
+        phone in 6 segments (`follow.phone_backgrounds`). Compare each
+        one's paint with the fitted pitch drawn through the cameras; a
+        jump between two segments is a move. Finding when inside a
+        segment needs frames within it. The manifest's gravity sensors
+        may show a tilt for free, but not a turn about the vertical.
+      - Correct: a pitch pose per stretch between moves, refitted from
+        the approved pitch (same pitch, new camera pose: a rotation, plus
+        a translation if the tripod was carried), with nothing asked
+        again unless the refit fails its check. Everything that reads
+        `pitch.json` (`ball.py`, `offpitch.py`, `phases.py`, `play.py`,
+        `follow.py` among them) then reads the pose for its time.
+      - Test footage: none has a known move. Either record one (turn the
+        tripod a few degrees at a noted time) or shift a recording's
+        second half through a known rotation.
+      Done when a recording with a known move is flagged at the right
+      segment and the pitch after it is as close to its paint as before.
 - [ ] Pixel 11 Pro reports a 108.8 deg horizontal field of view but its
       recorded frame is ~104 deg (stitcher's focal estimate); the Pixel
       11's 103.6 deg matches. Check `CameraSelection.horizontalFovDeg`
@@ -1435,6 +1462,384 @@ infrastructure work is tracked in the main repo's `docs/BACKLOG.md`.
       a small margin). With yellow and a hand start pose the fit converges
       (86.2 x 54.4 m, camera 2.0 m). The tap page shows the choice for
       confirmation. Orange, red and blue are untested on real fields.
+    - Five points instead of 13 (`pitchfive.py`, 2026-12-01): would the
+      four corners and one point on the halfway line near the camera do
+      for the pitch check? Each set refitted with the lines as taps mode
+      does, from the engine's first fit and from no fit, clean and with
+      the points moved 3 px (10 draws). Near corners are the real taps;
+      far corners and the halfway point come from the recording's own
+      pitch.json, which flatters the corner sets. Ground disagreement
+      with the reference over the pitch, 90th percentile, 13 taps / 5
+      points, from the first fit: rec7 0.17 / 0.39 m (moved: 0.36 /
+      0.54), rec9 0.11 / 0.09 (0.24 / 0.21), rec3 2.1 / 1.8 (2.3 / 1.9),
+      rec4cal 3.6 / 3.6 (3.6 / 3.7), rec6 1.1 / 18.4 (the first fit is
+      88 m long and 122 px off the taps; 13 taps pull it back, five
+      points leave the camera 0.95 m up; from no fit 1.0 / 3.8). rec8:
+      both far corners are above the panorama's top edge, and three
+      points fail. On rec4cal against the traced paint
+      (night-2026-10-21) five points are as good at the ends (1.4-1.9 px
+      against 1.4-1.5) and better near the camera, where the 13 taps have
+      no point: halfway 8.3 / 13.5 px against 37.5 / 90.3, near touchline
+      11.0 / 21.2 against 45.8 / 54.5. Four corners without the halfway
+      point: halfway 18.1 / 44.0. From no fit, 2 of 10 moved draws on
+      rec4cal ran to a 160 m pitch. So: enough on the high mounts (6 m)
+      with all four corners in view; not on their own at 2.4-2.7 m or
+      when a far corner is out of the picture. Not tested: real taps on
+      the far corners; the cameras-from-the-pitch path (no stitch).
+    - Five points are what the pitch check asks for (2026-12-02):
+      `pitch.py review` lists the four corners and "halfway line near
+      the camera" (`FIVE_POINTS`, `review_points`), so the web and Mac
+      apps, which draw whatever the engine lists, and `pitchtap`
+      (`--all` for the older keypoints) ask for those. The halfway point
+      is fitted to its line, as a post base to its goal line
+      (`on_a_line`, also in `jointfit.py`). Corners don't fix the size:
+      with all four tapped and no box or circle keypoint, the taps-alone
+      fit holds the length and takes the size where the boxes and circle
+      lie best on the paint (`fit_taps_alone`, `sized_off_paint`), and
+      the choice among starts and the near-touchline fit's acceptance
+      also count those markings (rec9 with its points moved 3 px took a
+      92 x 55 m pitch under a 2.6 m camera for its own: boxes 13-16 px
+      off the paint against 1.1). A corner the fit puts off the panorama
+      is offered at its edge (`pointsOffPanorama`; left there it counts
+      as not seen), and then, or after a corner was skipped, the older
+      box and circle keypoints are offered too. On copies, near flags
+      from the real taps and the other three points from each saved map
+      (flattering), clean and moved 3 px three times: rec3 109-110.5 x
+      60-61 m (saved 109.3 x 60.5), rec4cal 101.0-102.9 x 59.6-60.5,
+      camera 2.6 m, rec7 101.5-101.8 x 59.6-59.7, rec9 101.6-102.0 x
+      60.0-60.3; all goals 7.32 m but one 7.6 (rec4cal, one draw). rec6:
+      109.0 x 71.9 m, goals 6.4 and 7.6 m (its 13-tap map is doubtful
+      too). rec8's panorama (not levelled) has both far corners out of
+      view: three points give 106 x 66 m, 95 px off; the older keypoints
+      are then offered. No post bases are asked for: the goals are
+      found within 3 m of each goal line's middle. rec8 on its
+      levelled copy (far corners in view; they and the halfway point
+      from a 13-tap refit there that is itself off its near touchline,
+      so a poor reference): 68.4 x 40.3 m, camera 2.58 m, on the taps
+      (3 px) and the stripe (1.1 px) and 104 px off the real taps. The
+      size is not found: refits from ten sizes, 60 to 120 m, all sit on
+      the five points and the stripe, with the boxes and circle on 52
+      to 59% of the white, yellow and orange paint together at every
+      size (the field is painted for several sports; the orange mask
+      holds 5% of the boxes). So five points size a pitch only where
+      its boxes and circle stand out in the paint. Open: a point that
+      carries the size (a centre-circle crossing in place of the free
+      halfway point, or the pitch's size asked for); real taps on
+      far corners and the halfway line (none exist); the
+      cameras-from-the-pitch path (`jointfit.py taps`/`search`) with
+      corners only, where nothing yet sizes the pitch; pitches without
+      a halfway line.
+    - The game's format asked in the pitch check, and the pitch sized
+      by that format's goals (2026-12-11). Why: five points and a
+      touchline fit a pitch of any size, the paint settles it only
+      where boxes and a circle stand out (not rec8), and younger
+      players' pitches and goals are smaller. `pitch.py` `FORMATS`
+      (11v11: 7.32 m goals, 85-125 m long; 9v9: 6.40 or 4.88 m, 55-85 m;
+      7v7: 5.64, 3.66 or 4.88 m, 40-70 m; the lists are from memory of
+      US Youth Soccer and FA sizes and not checked against either),
+      `pitch/format.json`, `goal_width_seen` (one width for both ends,
+      height a third of it, the frames found as the goal finder does),
+      `size_by_goals` (the first of the format's goals that leaves the
+      pitch a length the format has), `refit_with_taps(goal_dt, fmt)`.
+      11v11: the paint sizes the pitch first and the goals overrule it
+      past 10% (`GOAL_OVER_PAINT_TOL`); 9v9 and 7v7: only the outline
+      and halfway line are fitted and drawn (their boxes aren't
+      modelled) and the goals alone size the pitch, "size not known"
+      (`sizedBy: unknown`) when none are found. The engine asks
+      (`questions.pitch.format`), takes `format` with points, refuses
+      an approve that changes it (`answer --format`); the web check and
+      the Mac app show the three choices. Measured on the six saved
+      bench maps, each grown to 0.68, 1 and 1.3 times its size: the
+      goals give back the saved length within 1.1% on rec3, rec4cal,
+      rec7, rec8 and rec9 (rec8 from 68%: 102.2 m for 101.3); rec6
+      -7.3%, +3.7% and nothing found (its map is already doubted).
+      Through the whole five-point refit from maps shrunk to 0.7 (near
+      flags real, the rest from the saved maps): rec3 110.5 x 60.8,
+      rec4cal 100.6 x 59.4, rec7 101.5 x 59.6, rec9 101.7 x 60.0, goals
+      7.32 m on all four; rec6 109.0 x 71.9 with goals 6.4 and 7.6 m.
+      With a 4% tolerance over paint rec3 went from 110.5 to 115.7 m
+      (goal width reads 3-5% differently between fits of one pitch),
+      hence 10%. Player height as a second source, from `people.json`
+      on the saved maps: median upright height 1.71 (rec3), 1.65
+      (rec4cal), 1.77 (rec7), 1.81 m (rec8), about +-5%, and it leans
+      on knowing the players' age: a check at most, not used. Not
+      tested: any real 9v9 or 7v7 footage (none
+      exists; synthetic tests only); a pitch whose goals are not its
+      format's. Open: 9v9/7v7 boxes and centre circle modelled per
+      format; `goals_on_lines`' width list limited by format; the
+      format asked once per team or venue rather than per game; the
+      cameras-from-the-pitch path sized by goals.
+    - rec8's mount was turned during the game, and its stitch is off
+      at the seam (2026-12-11). Each phone's view against segment 0 at
+      150 s (features matched every 30 s over segments 0-3): still from
+      75 s, then Main -230 px and Secondary -207 px at 4K (about 6 deg
+      of yaw) from 6.6 minutes in (Main segment 1 between 105 and 135
+      s), and still again. The phones did not turn quite together (23
+      px apart in x, 11 in y). `setup_cameras` calibrates on segment 0
+      and refines on frame pairs from across the game, so rec8's
+      cameras are a compromise between the two positions: 8.3 px median
+      at 4K after refine, against 3.5 px when stitched and refined on
+      segments 2 and 3 only, where the lines then meet at the seam
+      (they step 20-25 px with the compromise). The line fit, which
+      would also say the mount moved, never runs on rec8: `paint_lines`
+      finds almost no paint under the floodlights (Secondary: 8000
+      points on a patch of turf texture and none on a line; Main: a few
+      short pieces), so every segment has 0 to 190 points in the
+      overlap for the 1500 needed, with any gate. The bench's rec8
+      picture (2026-11-12) is from after the turn, drawn with those
+      cameras; its two halves are 0.45 deg apart in yaw against the
+      segment 2-3 stitch, and the 15 taps were made on it. A rebuild
+      from segments 2 and 3 (levelled, 3.9 deg forward; taps carried by
+      a rotation per half, 2.2 px median) is kept beside the bench
+      files in `pitch/post-turn-2026-12-11/`, not adopted: 101.4 x 60.5
+      m, camera 2.87 m, taps 6.3 px median and 21.2 worst (5.2 / 21.5
+      on the bench map), the near stripe clean (straight to 1.0 px)
+      but not met with the taps (camera 3.82 m with it, a tap 40 px
+      off), right goal found at 6.4 m on its rear frame. The bench
+      files are as they were (a first rebuild from segment 0, before
+      the turn, was put in and taken out the same day:
+      `pitch/before-2026-12-11/` holds the same files as the bench).
+      Five points on that first rebuild: paint sized it 116-126 m, the
+      goals 102.7-104.0 m. To do: (1) find a turned mount before
+      calibrating (each phone's view against its settled start, as
+      above) and calibrate per stretch, or fail the recording's later
+      part loudly; refine only on pairs from one stretch; (2)
+      `paint_lines` under floodlights and on coloured paint (the grass
+      mask and the 25 grey-level contrast drop the lines); (3) rec8's
+      taps made again on the post-turn panorama, then the bench
+      adopted and its caches remade; (4) goals limited to the format's
+      widths (rec8's right goal).
+    - A turned mount found before calibrating, and paint found under
+      floodlights (2026-12-11; (1) and (2) above). `follow.py`:
+      `mount_stretches` looks through each phone every 60 s (SIFT at
+      960 px against the stretch's first view; moved when what both
+      show has shifted 15 px at 4K and the next look agrees, or when a
+      view shares nothing with the first and is the same as the next: a
+      phone still in hand) and `setup_cameras` fits the cameras on the
+      longest still stretch only: the stitcher, refine's pairs and the
+      line fit's backgrounds all from inside it, a WARNING naming the
+      spans the cameras don't fit, and `mount` (stretches,
+      calibratedOn) in cameras.json. With a moved mount the stretch's
+      three fullest segments are each stitched and the stitch that
+      carries the phones' matches across best is kept (rec8's segment
+      1 alone gave focal 451 for 368 and the line fit stayed there:
+      paint 1.1 px, lenses 4.8% apart). `pitch.background` draws from
+      inside the calibrated span (another segment if the asked one is
+      outside). `paint_lines`: contrast also 2.5 times the turf's own
+      grain around the point (151 px at 4K), and `turf_mask` takes the
+      picture's own turf colour when most of the lower picture has it
+      and it is a yellow-green to green (rec8: hue 18-35, grass mask
+      0.3% and 4.5% of the two pictures, now 50% and 45%). rec8 from
+      nothing (segments 0-3, the whole ones the bench holds): still
+      for 0-35, 35-395 and 395-1140 s, fitted on the last; stitch from
+      segment 3 (80.0 deg, focal 365/386), refine 3.7 px, line fit on
+      segments 1-3 with 6000 paint points each in the overlap (0 to
+      190 before): 0.55-0.60 px median at 4K, lenses 2.8% of the
+      camera height apart; the lines meet at the seam. With the paint
+      fix alone and no mount check the line fit already ran (0.66-0.76
+      px on segments 1-3) and flagged segment 0. Other recordings,
+      cached cameras, detector before -> after: rec9 seam 0.37 -> 0.39
+      and 0.36 -> 0.36 px with 7104 -> 8287 and 6169 -> 8147 points in
+      the overlap; rec3 890 -> 4131 and 411 -> 4084 points (4.35 ->
+      3.37, 5.28 -> 3.03 px: its line fit, skipped until now, would
+      run); rec4cal 652 -> 1257 and 662 -> 1326 (still under the 1500
+      needed), Main's 20143 points of grain down to 2676. Mount check:
+      no move on rec9 (43 minutes looked at in order; its first 65 s,
+      a phone being set, is a stretch of its own, and a stretch under
+      120 s is not a moved mount: calibration then goes as it always
+      has), rec3, rec4cal. rec9 from nothing on segments 0, 4, 5, 8:
+      line fit 0.35-0.46 px (its cached cameras: 0.35-0.47).
+      `tests/test_mount.py` (8). Not done: cameras per stretch (the
+      spans outside the longest have no cameras: rec8's first 6.6
+      minutes); the engine telling the user about them; rec3's and
+      rec4cal's cameras remade; the check on a game with a slow drift
+      or a windy pole (none in the bench); rec7, whose first segments
+      are on another mount and aren't in the bench.
+    - rec8's bench cameras and panorama replaced with that calibration
+      (2026-12-12). `phase0/cameras.json` and `pitch/background.png`
+      are the engine's own from 395-1140 s; the 15 taps are carried
+      over by the rotation between the old and new panoramas (2.2 px
+      median on 6000 shared features; each marked `carried`) until
+      they are tapped again on the new picture (`pitch-tap-rec8`,
+      port 8822); `pitch.py taps` and `goals` from those: 101.7 x
+      60.1 m, camera 3.17 m, taps 8.5 px median and 16.6 worst (6.3
+      and 21.2 on the old picture's cameras), yellow near touchline
+      1.7 px, both goals 7.32 m. The files replaced are in
+      `pitch/before-2026-12-11/`. **The mount moved a second time**:
+      Main's view in segments 10-14 (2850 s on) is 29-33 px at 4K
+      from its view in 395-1140 s, steady through all five. Two of
+      rec8's four play clips (3000 and 3600 s) and its ball label
+      set (segment 11) are in that later stretch, and Secondary's
+      video for it is not in the bench, so it can't be calibrated
+      from the store. Not done: the caches under `bench-cache/rec8`
+      (stale on cameras, pitch and goals; the pass A caches for 3000
+      and 3600 s can't be remade without Secondary's later
+      segments), `bench.py stamp`, the play bench rerun and rec8's
+      baseline.
+      Five points tapped on the new picture the same day
+      (`pitch/taps_five_2026-12-12.json`) are not the map's: the far
+      corners can't be seen, `pitch.py taps` from them gave 109.4 x
+      65.5 m with both far corners 40 px off, and the November
+      goal-mouth points lie 13 and 7 px off the goal lines the new
+      corners give. The map is from 16 points: the 13 carried
+      ones that aren't corners, the two near corner flags and the
+      halfway point as tapped anew, no far corners: 101.4 x 60.1 m,
+      camera 3.07 m, taps 8.5 px median and 17.0 worst, both goals
+      7.32 m (`pitch/taps_all_2026-12-12.json` has all 18). The two far
+      corner flags were then put in `taps.json` where that fit has
+      them (`fromFit`), as the tap page's accept does; the map was
+      not refitted for it. The tap page now draws each side between its two
+      tapped corners (a great circle, no fit) and the halfway line
+      through its point; not the near touchline, whose flags are 173
+      deg apart as the camera sees them.
+    - The stitch levelled to gravity (`follow.level`, in
+      `setup_cameras` right after the stitcher, 2026-12-01). Why: rec8's
+      pitch panorama cuts through the far goals. The window is 2 deg
+      above the horizon to 38 below in the stitcher's frame, which on
+      rec8 is tipped forward (the pitch fit's tilt is 6.5 deg), so the
+      far touchline (tapped at -1.94 deg) is on the top edge and the far
+      corners above it; the phones' frames reach 28 deg higher. The
+      manifest's "settled" gravity readings, put through each phone's
+      stitched rotation, say how far each stitch is tipped forward
+      (against the fitted pitch's tilt): rec3 -0.3 (1.4), rec4cal 0.0
+      (0.3; its cameras were levelled by hand), rec6 -2.0 (-1.5), rec7
+      3.2 (3.5), rec8 4.6 (6.5), rec9 0.3 (0.2); roll within 1 deg; two
+      phones on one mount within 0.5 deg of each other. Each phone's
+      median over its settled locks (rec9's first is 2 deg off the
+      rest); the device's own `orientation` only without locks (rec8
+      Main's is 44 deg down on its side, rec9 Secondary's 16 deg: in the
+      hand); right-way-up phones only (an upside-down phone's tilt and
+      roll in its upright frame are unchecked: rec3, rec4cal and rec6
+      level on Main alone). Before `refine` and `refine_lines`, which
+      keep Main as the world reference, so the lens offset is fitted
+      with the ground level in the frame it assumes. cameras.json gets
+      "levelled" (the turn and which phones). `tests/test_level.py`
+      (12); the suite passes (241; test_pitch_regression's 4 known
+      failures unchanged). rec8 on a copy (segments 0-3, the ones whole
+      in the bench store; cameras.json removed, `pitch.py <copy> 1`):
+      "tipped +5.0 deg forward, rolled +0.7"; the panorama shows the
+      whole pitch with the trees behind it; the taps, carried over as
+      phone pixels (`jointfit.py taps`, `taps_in_angles`), put the far
+      halfway end at +2.95 deg (was -1.94). The lines-only fit is as
+      wrong as before (99 x 69 m, tilt -13.8 deg; before 103 m, camera
+      8 m). `pitchfive.py`'s tap refit (no post bases): 6.2 / 17.5 px,
+      102.1 x 59.8 m, as in the old frame (6.6 / 15.1, 101.6 x 59.7);
+      `pitch.py taps` from the wrong lines-only start settles at 128.5 x
+      70.1 m with taps up to 74 px off, tilt 0.5 deg (the adopted
+      old-frame fit: 113.3 x 64.5, worst 74.7 px): rec8's tap refit is
+      unsound in both frames and is not this change's doing. All five of
+      `pitchfive.py`'s points are now in view; from them alone (cold)
+      10.1 / 52.7 px, 113.6 x 61.9 m, where three points gave nothing.
+      Open: the follow cam and `jointfit.py` on a levelled recording;
+      bench recordings keep their cached cameras (rebuilding one redoes
+      its taps, pitch, goals and detections).
+    - Cameras without a stitch start from the mount's readings
+      (2026-12-01): `jointfit.py rough` took each device's own
+      `orientation`, on rec8 Main the in-hand one (44 deg down, on its
+      side). It now takes the median of the settled locks, as the
+      levelling does (`follow.mount_readings`), and the device's own only
+      without locks. Tested in `tests/test_level.py`; not run on a
+      recording whose stitch fails.
+    - Tap refit from the taps alone as well (`pitch.refit_with_taps`,
+      2026-12-01). `pitch.py taps` refitted the lines and taps from the
+      current fit only, and a current fit that is far off holds it in
+      the wrong place whatever the taps say: rec8's adopted fit is 113.3
+      x 64.5 m, camera 5.35 m, taps 9.7 px median and 74.7 worst. Now
+      also fitted from the pose that puts the keypoints on their taps
+      with no paint and no warp (from the current fit and START_POSE at
+      2-8 m up; needs 6 keypoints, 2 of them on a box or the circle),
+      and the fit that leaves the taps closer (median + worst / 4) is
+      kept. From each recording's fit before its taps, median / worst
+      px, current fit -> taps alone: rec3 3.9 / 10.6 -> 3.3 / 11.7,
+      rec4cal 5.2 / 16.2 -> 3.5 / 15.7 (102.7 x 60.3 m), rec6 4.4 / 14.0
+      -> 4.2 / 15.4 (current kept), rec7 2.0 / 7.7 -> 1.9 / 7.7, rec9
+      4.0 / 23.4 -> 4.3 / 27.0 (current kept), rec8 10.4 / 28.3 (106.8 x
+      61.3 m, camera 4.14 m) -> 5.9 / 16.9 (102.2 x 59.9 m, 2.89 m); the
+      levelled rec8 copy 14.1 / 45.0 (119.4 x 65.2) -> 6.2 / 16.1 (101.8
+      x 59.7 m, 2.96 m). rec8's field then measures what rec7's and
+      rec9's do (102.0 x 59.9, 101.8 x 60.1), and in the levelled
+      panorama the far touchline is 2.95 deg below the horizon, which a
+      camera 3 m up and 62 m away gives (5.35 m up would be 104 m away).
+      So rec8's adopted pitch.json was wrong. Replaced 2026-12-02 in the
+      bench store (`pitch.py taps` from its fit before taps, then
+      `goals`): 102.2 x 59.9 m, camera 2.89 m, taps 5.9 / 16.9 px. The
+      old pitch.json and goals.json are in `pitch/before-2026-12-02/`.
+      That refit's near touchline lay on no paint, between the white
+      line and the orange one (no tap is on the near side, and the white
+      mask pulled it towards another sport's line). The football
+      markings on this field are orange: `pitch/paint.json` now says
+      yellow (the mask that finds them). Lines and taps refitted on that
+      mask with everything free put the camera 3.42 m up (tilt 5.4 deg)
+      and the goal frames no longer fitted (left rejected, both 5.49 m);
+      with the height held at the white refit's 2.9 m: 101.6 x 60.2 m,
+      taps 6.4 / 16.0 px, near touchline on the orange line (0 px
+      median, 5 px at 90%), tilt 4.57 deg (the phones' gravity: 4.6),
+      goals both found, 6.2 and 6.0 m wide at x +-50.8. That is the map
+      then. It was wrong: "on the orange line" was measured at points
+      spread evenly in metres, nearly all far away, and by direction the
+      near touchline was up to 250 px (7.5 deg) off close to the cameras,
+      covered by a bottom-of-frame warp (w3) of 9.9 deg. Measured by
+      direction (one point per 3 deg of yaw along the stripe's centre):
+      each phone's half of the orange line is straight to 2-3 px, the
+      two halves are 1.8 deg apart, and one straight line through both
+      leaves 13.5 px rms (28 max). Taps plus those points, no lines
+      term, in a scratch script: rigid 7.3 / 43.0 px taps, near line
+      12.8 px rms; with w1, w2 free (-1.13, -0.62 deg) taps 6.4 / 18.8
+      px, near line 3.7 px rms (12 max), 101.7 x 60.0 m, camera 3.56 m,
+      3.44 m behind the touchline; w3 and a crowned field change
+      nothing. That is the map now (`pitch.py taps` would not reproduce
+      it; the height-held one is `before-2026-12-02/pitch_height_held.json`).
+      The goals do not fit it: left rejected (5.49 m), right 5.8 m, and
+      the drawn frames are narrower than the real ones. With the camera
+      at 2.9 m they were found (6.2, 6.0 m) but the near line is 200 px
+      off. That conflict is the goal finder's, not the map's (2026-12-02):
+      both crossbars are above the panorama's top edge (a 2.44 m bar
+      would be at rows -18 and -9), and `goals_on_lines` scores frame
+      points outside the panorama as 8 px from white, so a frame small
+      enough to be all in view wins; and it takes the tapped post's
+      place from where the tap's ray meets the ground, 1.1 m along the
+      goal line from the post for a tap 4 px off the line (left goal).
+      With the post at the nearest point on the goal line and only the
+      part in view scored (about 30%: the lower posts), both goals are
+      7.32 m, centred within 0.2 m, 0.0-0.1 px from white, on this map
+      and on the 2.9 m ones alike: the posts' feet do not measure the
+      camera's height. Both are now in `pitch.py` (`frame_fit`,
+      `post_on_goal_line`; a frame needs 25% of itself and of each
+      post in view; the crossbar may sit up to 0.2 m above standard
+      when scored), and rec8's saved `goals.json` is redone: 7.32 m
+      both, z -0.04 and +0.12. On copies of the six recordings all
+      twelve goals come out 7.32 m and valid. The tap refit now also
+      fits the near touchline's own paint, found from the tapped
+      corner flags and measured every 3 deg of yaw (`near_stripe`,
+      `near_line_px`), with w3 held at 0, starts at several camera
+      heights chosen on taps plus stripe, and the paint colour chosen
+      among white, yellow and orange when `paint.json` is absent.
+      `pitch.py taps` from rec8's `pitch_before_taps.json` with no
+      `paint.json`: 101.3 x 59.9 m, camera 3.59 m, taps 5.2 / 21.5 px,
+      near touchline 2.9 px rms (6.8 worst); this is now the
+      saved map, goals 7.32 m at z -0.07 and -0.03 (the hand script's,
+      101.7 x 60.0 m, is `before-2026-12-02/pitch_hand_script.json`).
+      rec4cal: near touchline
+      84 -> 2.6 px rms, camera 3.11 -> 2.61 m, worst tap 15.7 -> 23.8
+      px. rec7: 1.7 -> 0.8 px rms, median tap 1.9 -> 2.3. rec3 has no
+      clean stripe and is unchanged. Open: rec6 and rec9 find a stripe
+      281 and 114 px rms from their maps' near touchline but no fit
+      meets it and the taps together (the stripe fit is kept only
+      within 1.3x of the plain refit's tap score), so they keep the old
+      fit; the model's halfway line is 0.25 m (rec4cal) and 0.5 m
+      (rec8) to the side of its paint at the near touchline, where
+      nothing observes it; rec8's camera height sits in a flat valley
+      (3.5-3.8 m); posts-only goals pass the same 3 px bar as full
+      frames. The white-mask refit is kept as
+      `before-2026-12-02/pitch_white_refit.json`.
+      Not remade: rec8's bench caches (`bench.py check` reports them
+      stale, so its play score of 13/16 is from the old map until pass
+      A, ball candidates and roles are remade and stamped), `teams/`,
+      and the off-pitch marks in its label sets. The Mac app's own
+      folder for the game still has the old map.
+      `tests/test_pitch_taps.py` (5); the suite passes (247;
+      test_pitch_regression's 4 known failures unchanged). Not run: the
+      engine's pitch check end to end.
 - [ ] Ball labelling: `labelset.py` (300 random moments, RF-DETR
       suggestions, stitched panoramas; unlabelled frames turned into
       both-phone moments) and `label/server.py` (local page: panorama

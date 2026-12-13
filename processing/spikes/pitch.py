@@ -83,13 +83,27 @@ def background(rec: Path, seg: int, pano: Pano):
     # Each pixel from the phone that sees it farther from its frame edge.
     use_main = maps[0][2] >= maps[1][2]
     seen = (maps[0][2] >= 0) | (maps[1][2] >= 0)
+    span = follow.calibrated_span(rec)
+    if span:  # the mount moved during the game: the pitch is drawn from where the cameras were fitted
+        starts = follow.segment_starts(devs)
+
+        def room(k):
+            d = min(devs["main"]["segments"][k]["durationMs"], devs["secondary"]["segments"][k]["durationMs"]) / 1000
+            return min(d - 5, span[1] - starts[k] - 30) - max(5.0, span[0] - starts[k] + 30)
+
+        if room(seg) < 20:
+            was, seg = seg, max(phase0.covered_segments(manifest, report) or range(len(starts)), key=room)
+            print(f"segment {was} is from before or after the mount was moved: the pitch is drawn from segment {seg}")
     o = report["segments"][seg]["offsetS"]
     dur = min(devs["main"]["segments"][seg]["durationMs"], devs["secondary"]["segments"][seg]["durationMs"]) / 1000
+    lo, hi = 5.0, dur - 5
+    if span:
+        lo, hi = max(lo, span[0] - starts[seg] + 30), min(hi, span[1] - starts[seg] - 30)
     stack = []
     for a, b in phase0.grabs([lambda t=t: (
             phase0.frames_at(rec / devs["main"]["segments"][seg]["objectKey"], t, 1, 30, follow.SRC_W, flip[0])[0],
             phase0.frames_at(rec / devs["secondary"]["segments"][seg]["objectKey"], t + o, 1, 30, follow.SRC_W,
-                             flip[1])[0]) for t in np.linspace(5, dur - 5, BG_FRAMES)]):
+                             flip[1])[0]) for t in np.linspace(lo, hi, BG_FRAMES)]):
         wa = cv2.remap(a, maps[0][0], maps[0][1], cv2.INTER_LINEAR)
         wb = cv2.remap(b, maps[1][0], maps[1][1], cv2.INTER_LINEAR)
         stack.append(np.where(use_main[..., None], wa, wb))
@@ -349,6 +363,18 @@ class PitchPose:
     def angles(self, xz: np.ndarray) -> np.ndarray:
         return self._to_angles(self.directions(xz))
 
+    def ground_track(self, yaw_deg: float, pitch_deg: float) -> tuple[np.ndarray, float]:
+        """One ray's course over the ground: its unit direction in pitch
+        metres and the metres it drops per metre along that course
+        (negative: it climbs). A point r metres along is
+        (cx, cz) + r x direction, h - r x drop above the ground."""
+        y, p = np.radians(yaw_deg), np.radians(self.unwarp(yaw_deg, pitch_deg))
+        d = np.array([np.sin(y) * np.cos(p), np.sin(p), np.cos(y) * np.cos(p)]) @ self.Rt
+        c, s = np.cos(self.rot), np.sin(self.rot)
+        u = np.array([c * d[0] + s * d[2], -s * d[0] + c * d[2]])
+        n = max(float(np.hypot(*u)), 1e-9)
+        return u / n, float(d[1] / n)
+
     def to_pitch(self, yaw_deg, pitch_deg) -> np.ndarray:
         """Where rays (degrees) meet the ground, in pitch metres; NaN above
         the horizon."""
@@ -411,9 +437,9 @@ def fit_pose(mask: np.ndarray, pano: Pano, v0, stages=STAGES, verbose: bool = Tr
     return PitchPose(v)
 
 
-def draw(bg: np.ndarray, pano: Pano, pose: PitchPose) -> np.ndarray:
+def draw(bg: np.ndarray, pano: Pano, pose: PitchPose, only=None) -> np.ndarray:
     img = bg.copy()
-    ang = pose.angles(pitch_lines(pose.L, pose.W, pose.k, step=0.1))
+    ang = pose.angles(pitch_lines(pose.L, pose.W, pose.k, step=0.1, only=only))
     x, y = pano.to_px(ang[:, 0], ang[:, 1])
     ok = (x >= 0) & (x < pano.w) & (y >= 0) & (y < pano.h)
     for xi, yi in zip(x[ok].astype(int), y[ok].astype(int)):
@@ -534,6 +560,33 @@ def goal_frame(x0: float, z0: float, w: float, h: float, step: float = 0.1):
     return xz, height
 
 
+# A frame is scored on the part of it the panorama shows. From a low mount a far goal's crossbar is
+# above the top edge (rec8: both, ~30% of each frame in view, the lower posts); counted as far from
+# white, the missing part let a smaller frame wholly in view win (5.5 and 5.8 m for two 7.32 m goals).
+GOAL_MIN_IN_VIEW = 0.25  # of the frame, and of each post: with less in view a frame isn't scored
+
+
+def frame_fit(goal_dt: np.ndarray, pano: Pano, pose: PitchPose, x0: float, z0: float, w: float, h: float,
+              step: float = 0.2, trunc: float = 8.0) -> tuple[float, float]:
+    """(mean px from white structure, share in view) of a goal frame's
+    points, over those inside the panorama only. inf when too little is in
+    view to say (GOAL_MIN_IN_VIEW): both posts must show, or a frame with
+    one post on white and the rest out of sight would score a perfect 0 on
+    fewer points than the true frame is scored on. With the crossbar out of
+    view the posts alone place the goal; its height is then not measured."""
+    from scipy.ndimage import map_coordinates
+
+    xz, height = goal_frame(x0, z0, w, h, step=step)
+    ang = pose.angles3(xz, height)
+    x, y = pano.to_px(ang[:, 0], ang[:, 1])
+    ok = (x >= 0) & (x < pano.w - 1) & (y >= 0) & (y < pano.h - 1)
+    share = float(ok.mean())
+    n = len(np.arange(0.2, h + 1e-6, step))  # points per post: see goal_frame
+    if min(share, ok[:n].mean(), ok[n:2 * n].mean()) < GOAL_MIN_IN_VIEW:
+        return float("inf"), share
+    return float(np.minimum(map_coordinates(goal_dt, [y[ok], x[ok]], order=1), trunc).mean()), share
+
+
 END_TOUCHLINE_M = 35.0  # an end's local fit also uses this much of each touchline
 
 
@@ -581,16 +634,8 @@ def goal_candidates(goal_dt: np.ndarray, pano: Pano, pose: PitchPose, side: int)
     """Goal-shaped white structures near one end: (mean distance px, x, z,
     width, height) in `pose`'s coordinates, best first, at least 4 m apart.
     Includes stored goals and other pitches' goals: the markings decide."""
-    from scipy.ndimage import map_coordinates
-
     def score(x0, z0, w):
-        h = GOAL_H * min(1.0, w / GOAL_W)
-        ang = pose.angles3(*goal_frame(x0, z0, w, h, step=0.2))
-        x, y = pano.to_px(ang[:, 0], ang[:, 1])
-        ok = (x >= 0) & (x < pano.w - 1) & (y >= 0) & (y < pano.h - 1)
-        if ok.mean() < 0.9:
-            return 99.0
-        return float(np.minimum(map_coordinates(goal_dt, [y[ok], x[ok]], order=1), 8).mean())
+        return min(frame_fit(goal_dt, pano, pose, x0, z0, w, GOAL_H * min(1.0, w / GOAL_W))[0], 99.0)
 
     hl = pose.L / 2
     found = []
@@ -622,8 +667,9 @@ def detect_goals(bg: np.ndarray, mask: np.ndarray, pano: Pano, pose: PitchPose):
     pair is tried by refitting the pitch so the two goals stand mid goal
     line and the paint still fits. The right pair leaves each end's goal
     line, 6- and 18-yard boxes on the paint with the goals centred on them;
-    a stored goal or another pitch's can't. Run once per game.
-    Returns (goals, pose)."""
+    a stored goal or another pitch's can't. Frames are scored on the part
+    of them in view (frame_fit; "inViewShare" in each goal). Run once per
+    game. Returns (goals, pose)."""
     from scipy.ndimage import map_coordinates
 
     line_dt = cv2.distanceTransform((mask == 0).astype(np.uint8), cv2.DIST_L2, 5)
@@ -646,18 +692,20 @@ def detect_goals(bg: np.ndarray, mask: np.ndarray, pano: Pano, pose: PitchPose):
             sizes = {-1: (cl[3], cl[4]), 1: (cr[3], cr[4])}
             q = refit_with_goals(mask, bg, pano, pose, sizes)
             ends = {side: mean_dist(line_dt, q.angles(end_markings(side, q.L, q.k))) for side in (-1, 1)}
-            frames = {side: mean_dist(goal_dt, q.angles3(*goal_frame(side * q.L / 2, 0.0, *sizes[side])), 8)
-                      for side in (-1, 1)}
-            trials.append((sum(ends.values()) + sum(frames.values()), q, sizes, ends, frames))
+            fits = {side: frame_fit(goal_dt, pano, q, side * q.L / 2, 0.0, *sizes[side], step=0.1) for side in (-1, 1)}
+            frames = {side: min(fits[side][0], 8.0) for side in (-1, 1)}
+            shares = {side: fits[side][1] for side in (-1, 1)}
+            trials.append((sum(ends.values()) + sum(frames.values()), q, sizes, ends, frames, shares))
             print(f"  pair {cl[1]:.0f}/{cl[2]:.0f} + {cr[1]:.0f}/{cr[2]:.0f}: ends' lines {ends[-1]:.1f}/{ends[1]:.1f} px,"
                   f" goals {frames[-1]:.1f}/{frames[1]:.1f} px; pitch {q.L:.1f} x {q.W:.1f}, camera {q.h:.2f} m")
-    _, q, sizes, ends, frames = min(trials, key=lambda t: t[0])
+    _, q, sizes, ends, frames, shares = min(trials, key=lambda t: t[0])
     goals = []
     for side in (-1, 1):
         valid = ends[side] <= END_LINES_MAX_PX and frames[side] <= GOAL_MAX_DIST_PX
         goals.append({"side": side, "x": round(side * q.L / 2, 2), "z": 0.0, "width": round(sizes[side][0], 2),
                       "height": round(sizes[side][1], 2), "valid": bool(valid),
-                      "endLinesPx": round(ends[side], 2), "frameToWhitePx": round(frames[side], 2)})
+                      "endLinesPx": round(ends[side], 2), "frameToWhitePx": round(frames[side], 2),
+                      "inViewShare": round(shares[side], 2)})
     return goals, q
 
 
@@ -690,17 +738,39 @@ POST_TAP_M = 0.3                 # a tapped post base may be this far along the 
 # the best fit is taken instead of it.
 STANDARD_GOAL_WIDTHS = (3.66, 4.88, 5.49, 6.40, 7.32)
 STANDARD_GOAL_PX = 0.5
+# A crossbar is looked for up to this far above its standard height: 2.44 m is the height under the bar
+# (its centre is 0.06 m higher), and at a far end the map's heights are a few percent out. Without it a
+# smaller frame with its bar on the net or a back stay can score better than the true one, whose bar
+# the model draws just under the real one (rec6's left goal: 6.1 x 2.03 m at 1.7 px, valid, against
+# 7.32 m at 2.2 px; with the bar 0.2 m higher the 7.32 m frame is 0.1 px from white, as on every recording).
+CROSSBAR_SLACK_M = (0.0, 0.1, 0.2)
 POST_TAP = "{e} near post base"  # pitchtap/server.py's name for a goal's tapped post
+
+
+def post_on_goal_line(pose: PitchPose, pano: Pano, side: int, tap: dict, step: float = 0.02) -> float:
+    """Where along its goal line (z, metres) a tapped post base stands: the
+    point of the pose's goal line nearest the tap in the panorama. Not where
+    the tap's ray meets the ground: at a grazing angle that runs metres
+    along the line for a few pixels off it (rec8's left post: a tap 4 px
+    from the line landed 1.1 m along it)."""
+    zz = np.arange(-pose.W / 2, pose.W / 2 + 1e-6, step)
+    a = pose.angles(np.c_[np.full_like(zz, side * pose.L / 2), zz])
+    x, y = pano.to_px(a[:, 0], a[:, 1])
+    tx, ty = pano.to_px(tap["yaw"], tap["pitch"])
+    return float(zz[np.argmin(np.hypot(x - tx, y - ty))])
 
 
 def goals_on_lines(bg: np.ndarray, mask: np.ndarray, pano: Pano, pose: PitchPose, taps: dict) -> list[dict]:
     """The goals of a pitch whose pose is settled (fitted with tapped
     keypoints): each stands on its goal line, and the pose isn't refitted.
-    A tapped near post base fixes that post, and the width is the one whose
-    frame lies best on white structure; without a tap the goal's centre is
-    searched too. A tapped post whose frame can't be found (a dark or
-    cluttered end) still gives the goal: centred on the pitch, as goals are.
-    "from" says which: "tap+frame", "frame" or "tap"."""
+    A tapped near post base fixes that post (post_on_goal_line), and the
+    width is the one whose frame lies best on white structure (frame_fit:
+    the part in view; the crossbar up to CROSSBAR_SLACK_M higher); without a tap the goal's centre is searched too. A
+    tapped post whose frame can't be found (a dark or cluttered end) still
+    gives the goal: centred on the pitch, as goals are.
+    "from" says which: "tap+frame", "frame" or "tap". "inViewShare" is how
+    much of the frame the panorama shows: where the crossbar is cut off the
+    height is the standard one for the width, not measured."""
     from scipy.ndimage import map_coordinates
 
     line_dt = cv2.distanceTransform((mask == 0).astype(np.uint8), cv2.DIST_L2, 5)
@@ -721,13 +791,10 @@ def goals_on_lines(bg: np.ndarray, mask: np.ndarray, pano: Pano, pose: PitchPose
         x0 = side * pose.L / 2
 
         def frame(z0, w):
-            return dist(goal_dt, pose.angles3(*goal_frame(x0, z0, w, height(w), step=0.2)), 8)
+            return min(frame_fit(goal_dt, pano, pose, x0, z0, w, height(w) + dh)[0] for dh in CROSSBAR_SLACK_M)
 
         tap = taps.get(POST_TAP.format(e=e))
-        zp = None
-        if tap and not tap.get("skipped"):
-            zp = float(pose.to_pitch(np.array([tap["yaw"]]), np.array([tap["pitch"]]))[0, 1])
-            zp = None if np.isnan(zp) else zp
+        zp = post_on_goal_line(pose, pano, side, tap) if tap and not tap.get("skipped") else None
         if zp is not None:
             # The near post is the one at smaller z; the goal opens away from the camera.
             posts = zp + np.arange(-POST_TAP_M, POST_TAP_M + 1e-6, 0.1)
@@ -745,11 +812,12 @@ def goals_on_lines(bg: np.ndarray, mask: np.ndarray, pano: Pano, pose: PitchPose
         src = ("tap+frame" if zp is not None else "frame") if found else None
         if not found and zp is not None and TAPPED_GOAL_WIDTHS[0] <= 2 * abs(zp) <= TAPPED_GOAL_WIDTHS[1] + 0.5:
             z0, w, src = 0.0, 2 * abs(zp), "tap"
-            d = frame(z0, w)
+        d, share = frame(z0, w), frame_fit(goal_dt, pano, pose, x0, z0, w, height(w))[1]
         goals.append({"side": side, "x": round(x0, 2), "z": round(float(z0), 2), "width": round(float(w), 2),
                       "height": round(height(w), 2), "valid": src is not None,
                       "endLinesPx": round(dist(line_dt, pose.angles(end_markings(side, pose.L, pose.k)), 12), 2),
-                      "frameToWhitePx": round(d, 2), **({"from": src} if src else {})})
+                      "frameToWhitePx": round(min(d, 8.0), 2), "inViewShare": round(share, 2),
+                      **({"from": src} if src else {})})
     return goals
 
 
@@ -789,7 +857,9 @@ def refit_with_goals(mask: np.ndarray, bg: np.ndarray, pano: Pano, pose: PitchPo
                     (gdt, q.angles3(*goal_frame(side * q.L / 2, 0.0, w, h)), GOAL_WEIGHT) for side, w, h in sizes]:
                 x, y = pano.to_px(ang[:, 0], ang[:, 1])
                 ok = (x >= 0) & (x < pano.w - 1) & (y >= 0) & (y < pano.h - 1)
-                r = np.zeros(len(x)) if dt is ldt else np.ones(len(x))  # goal points must stay in view
+                # A goal must stay in view; the part of it the panorama cuts off (a crossbar above
+                # the top edge) says nothing either way.
+                r = np.zeros(len(x)) if dt is ldt or ok.mean() >= GOAL_MIN_IN_VIEW else np.ones(len(x))
                 r[ok] = map_coordinates(dt, [y[ok], x[ok]], order=1) / trunc
                 parts.append(wgt * r)
             return np.concatenate(parts)
@@ -904,51 +974,299 @@ def tap_targets(pose: PitchPose) -> dict:
         out[f"{e} 18-yard front corner"] = (x0 - s * k * PEN_DEPTH, -k * PEN_HALF)
         out[f"{e} 6-yard goal-line corner"] = (x0, -k * GOAL_HALF)
         out[f"{e} 6-yard front corner"] = (x0 - s * k * GOAL_DEPTH, -k * GOAL_HALF)
+        out[f"far {e} corner flag"] = (x0, hw)
     out["halfway far end"] = (0.0, hw)
     out["circle near crossing"] = (0.0, -k * CIRCLE_R)
     out["circle far crossing"] = (0.0, k * CIRCLE_R)
     return out
 
 
-def taps_main(rec: Path) -> None:
-    """Refit the pitch with the lines plus tapped keypoints (pitch/taps.json, from
-    pitchtap/server.py), starting from the current pitch.json. Writes pitch.json
-    ("fittedWith": "lines+taps"; the previous fit is kept as pitch_before_taps.json),
-    overlay_taps.jpg, and prints how far each tap ends up from its keypoint."""
+# The pitch check asks for five points (review_main): the four corners, and one point anywhere on the
+# halfway line close to the cameras, where the 13 box and circle keypoints had none (pitchfive.py:
+# rec4cal's halfway line 8 px from its paint against 38). The older keypoints are still fitted when
+# a taps.json has them. Like a post base, the halfway point is only known to lie on its line.
+CORNER_TAPS = ("left corner flag", "right corner flag", "far left corner flag", "far right corner flag")
+HALFWAY_TAP = "halfway line near the camera"
+FIVE_POINTS = (*CORNER_TAPS, HALFWAY_TAP)
+HALFWAY_ABOVE_BOTTOM_DEG = 7.0  # review_main offers the halfway point this far above the panorama's bottom edge
+EDGE_MARGIN_DEG = 1.0           # ... and a point the fit puts off the panorama this far inside its edge
+
+
+def on_a_line(name: str) -> bool:
+    """A tap fitted to a line of the model, not to a point of it: a post base, the halfway point."""
+    return name.endswith("post base") or name == HALFWAY_TAP
+
+
+def tap_line(pose: PitchPose, name: str, n: int = 400) -> np.ndarray:
+    """The line an on_a_line tap lies on, pitch (x, z): its goal line, or the halfway line."""
+    x = 0.0 if name == HALFWAY_TAP else (-1 if name.startswith("left") else 1) * pose.L / 2
+    return np.c_[np.full(n, x), np.linspace(-pose.W / 2, pose.W / 2, n)]
+
+
+# The near touchline as its own observation. The line term of the fits (distance to the nearest paint,
+# truncated at 40 px or less) gives no pull to a touchline 200 px away, and it samples each marking evenly
+# in metres, so the stretch in front of the cameras, which fixes the camera's height and distance, hardly
+# counts. The stripe is found from the tapped corner flags instead (each half of the panorama is one
+# phone's, and in each the touchline is a great circle from its flag down to the bottom edge or the seam),
+# and its centre is compared with the model's near touchline every few degrees of yaw.
+NEAR_SEARCH_PX = 12.0    # paint this close to a great circle through the flag counts for it (the search)
+NEAR_PROFILE_PX = 45     # the stripe's centre is looked for this far either side of that circle
+NEAR_OUTLIER_PX = 6.0    # centres farther than this from the half's own great circle aren't the stripe
+NEAR_STRAIGHT_PX = 4.0   # a half's centres lie on one great circle to this (rms): rec8's are within 1.5
+NEAR_MIN_SHARE = 0.75    # ... along at least this share of the circle's course through the half
+NEAR_MIN_ARC_DEG = 10.0  # ... which is at least this long
+NEAR_FLAG_PX = 10.0      # ... and passes this close to the tapped corner flag
+NEAR_RISE_DEG = 3.0      # the touchline runs down the panorama from its flag (the goal line runs up, to the far flag)
+NEAR_STEP_DEG = 3.0      # one point of the stripe per this much yaw
+NEAR_WEIGHT = 3.0        # a stripe point's residual against a line point's, as TAP_WEIGHT
+NEAR_HEIGHTS = (2.5, 3.0, 3.5, 4.5)  # camera heights also tried as starts when a stripe was found
+NEAR_TAP_WORSE = 1.3     # the fit with the stripe is kept when its tap score is within this of the fit without ...
+NEAR_SIZED_WORSE_PX = 2.0  # ... and, with corners only tapped, left the boxes and circle this close to where they were on the paint
+NEAR_FIT_PX = 4.0        # ... and it reached the stripe: this close (rms). rec9's best ends 19 px off, the taps 1.8x worse
+# Colours tap_paint chooses among. Not blue: its finder also catches white paint (one phone's colour cast
+# turns rec6's right half blue; rec7's and rec9's white touchlines pass as blue), and a white field whose
+# white stripe failed would be written to paint.json as blue. Not red: never seen on a field. Either can
+# still be set in paint.json.
+TAP_PAINTS = ("white", "yellow", "orange")
+
+
+def _unit(yaw_deg, pitch_deg) -> np.ndarray:
+    y, p = np.radians(yaw_deg), np.radians(pitch_deg)
+    return np.stack([np.sin(y) * np.cos(p), np.sin(p), np.cos(y) * np.cos(p)], -1)
+
+
+def _arc(c: np.ndarray, e: np.ndarray, pano: Pano, side: int, step_deg: float):
+    """The great circle from direction c towards e (unit, at right angles), as (yaw, pitch, x, y), up to
+    where it leaves the panorama or `side`'s half of it."""
+    t = np.radians(np.arange(step_deg, 170.0, step_deg))
+    d = np.outer(np.cos(t), c) + np.outer(np.sin(t), e)
+    yaw = np.degrees(np.arctan2(d[:, 0], d[:, 2]))
+    pit = np.degrees(np.arcsin(np.clip(d[:, 1], -1, 1)))
+    x, y = pano.to_px(yaw, pit)
+    ok = (x >= 0) & (x < pano.w - 1) & (y >= 0) & (y < pano.h - 1) & (yaw * side > 0)
+    n = len(ok) if ok.all() else int(np.argmin(ok))
+    return yaw[:n], pit[:n], x[:n], y[:n]
+
+
+def _stripe_centres(mask: np.ndarray, pano: Pano, c: np.ndarray, e: np.ndarray, side: int) -> tuple[np.ndarray, int]:
+    """Centres (x, y) of the painted run nearest the great circle, across it, every 0.1 degree along it,
+    and how many places were looked at. Across, not per column: the stripe is steep where it runs away
+    from the cameras. A run that reaches the end of the profile is a patch, not a stripe."""
+    _, _, x, y = _arc(c, e, pano, side, 0.1)
+    if len(x) < 3:
+        return np.zeros((0, 2)), len(x)
+    tx, ty = np.gradient(x), np.gradient(y)
+    n = np.maximum(np.hypot(tx, ty), 1e-9)
+    nx, ny = -ty / n, tx / n
+    s = np.arange(-NEAR_PROFILE_PX, NEAR_PROFILE_PX + 1)
+    px, py = np.round(x[:, None] + s * nx[:, None]).astype(int), np.round(y[:, None] + s * ny[:, None]).astype(int)
+    ok = (px >= 0) & (px < pano.w) & (py >= 0) & (py < pano.h)
+    on = np.zeros(px.shape, bool)
+    on[ok] = mask[py[ok], px[ok]] > 0
+    out = []
+    for i in np.flatnonzero(on.any(axis=1)):
+        idx = np.flatnonzero(on[i])
+        a = b = idx[np.argmin(np.abs(s[idx]))]
+        while a > 0 and on[i, a - 1]:
+            a -= 1
+        while b < len(s) - 1 and on[i, b + 1]:
+            b += 1
+        if a > 0 and b < len(s) - 1:
+            mid = (s[a] + s[b]) / 2
+            out.append((x[i] + mid * nx[i], y[i] + mid * ny[i]))
+    return np.array(out).reshape(-1, 2), len(x)
+
+
+def near_stripe_half(mask: np.ndarray, dist: np.ndarray, pano: Pano, flag_px, side: int) -> dict:
+    """One half's near-touchline stripe from its tapped corner flag (panorama px): {"ok", "why", "points"
+    (yaw, pitch degrees, one per NEAR_STEP_DEG), "rmsPx", "share", "arcDeg", "flagPx"}. The great circle
+    through the flag with the most paint along it, among those that run down the panorama, is refined to
+    the paint's own centres, and accepted only when those are straight, nearly unbroken and end at the
+    flag: worn paint, clutter, another sport's line or a touchline out of view give ok False."""
+    flag = (YAW_RANGE[0] + flag_px[0] * DEG_PER_PX, PITCH_RANGE[0] + flag_px[1] * DEG_PER_PX)
+    f = _unit(*flag)
+    u = np.cross(f, [0.0, 1.0, 0.0])
+    u /= np.linalg.norm(u)
+    v = np.cross(f, u)
+    best = (0, None)
+    for th in np.radians(np.arange(0.0, 360.0, 0.1)):
+        e = u * np.cos(th) + v * np.sin(th)
+        _, pit, x, y = _arc(f, e, pano, side, 0.2)
+        if len(x) < NEAR_MIN_ARC_DEG / 0.2 or pit[-1] < flag[1] + NEAR_RISE_DEG:
+            continue
+        n = int((dist[y.astype(int), x.astype(int)] <= NEAR_SEARCH_PX).sum())
+        if n > best[0]:
+            best = (n, e)
+    c, e = f, best[1]
+    if e is None:
+        return {"ok": False, "why": "no line runs down from the flag"}
+    for _ in range(3):  # the circle through the flag, then twice the paint's own
+        pts, looked = _stripe_centres(mask, pano, c, e, side)
+        if len(pts) < 20:
+            return {"ok": False, "why": "no paint along the line from the flag"}
+        yaw, pit = YAW_RANGE[0] + pts[:, 0] * DEG_PER_PX, PITCH_RANGE[0] + pts[:, 1] * DEG_PER_PX
+        D = _unit(yaw, pit)
+        keep = np.ones(len(D), bool)
+        for _ in range(4):
+            nrm = np.linalg.svd(D[keep])[2][-1]
+            r = np.degrees(np.arcsin(np.clip(D @ nrm, -1, 1))) / DEG_PER_PX
+            keep = np.abs(r) < max(NEAR_OUTLIER_PX, 2.5 * float(np.sqrt((r[keep] ** 2).mean())))
+            if keep.sum() < 20:
+                return {"ok": False, "why": "the paint along the line from the flag isn't one line"}
+        c = f - (f @ nrm) * nrm
+        c /= np.linalg.norm(c)
+        e = np.cross(nrm, c) * (1 if np.cross(nrm, c) @ e > 0 else -1)
+    out = {"rmsPx": float(np.sqrt((r[keep] ** 2).mean())), "share": float(keep.sum() / max(looked, 1)),
+           "arcDeg": 0.1 * looked, "flagPx": float(abs(np.degrees(np.arcsin(f @ nrm))) / DEG_PER_PX)}
+    why = [w for w, bad in (("not straight", out["rmsPx"] > NEAR_STRAIGHT_PX), ("broken", out["share"] < NEAR_MIN_SHARE),
+                            ("short", out["arcDeg"] < NEAR_MIN_ARC_DEG), ("misses the flag", out["flagPx"] > NEAR_FLAG_PX)) if bad]
+    yaw, pit = yaw[keep], pit[keep]
+    pick = sorted({int(np.argmin(np.abs(yaw - q))) for q in np.arange(-180.0, 180.0, NEAR_STEP_DEG)
+                   if np.abs(yaw - q).min() <= NEAR_STEP_DEG / 4})
+    return {**out, "ok": not why and len(pick) >= 3, "why": ", ".join(why) or ("ok" if len(pick) >= 3 else "short"),
+            "points": np.c_[yaw[pick], pit[pick]]}
+
+
+def near_stripe(mask: np.ndarray, pano: Pano, obs: dict) -> tuple[np.ndarray | None, dict]:
+    """The near touchline's painted stripe in `mask`, from the tapped corner flags (obs, panorama px):
+    (points along its centre as yaw, pitch degrees, or None when neither half has a clean stripe; what
+    each half gave, by "left"/"right"). A half without a tapped flag isn't looked for."""
+    dist = cv2.distanceTransform((mask == 0).astype(np.uint8), cv2.DIST_L2, 5)
+    halves = {}
+    for side, e in ((-1, "left"), (1, "right")):
+        tap = obs.get(f"{e} corner flag")
+        halves[e] = near_stripe_half(mask, dist, pano, tap, side) if tap is not None else {"ok": False, "why": "flag not tapped"}
+    good = [h["points"] for h in halves.values() if h["ok"]]
+    return (np.concatenate(good) if good else None), halves
+
+
+def near_line_px(pose: PitchPose, line: np.ndarray) -> np.ndarray:
+    """How far the stripe's points (yaw, pitch degrees) are from the pose's near touchline, panorama px,
+    by direction: from each point to the nearest place on the model's line, wherever that is (below the
+    panorama's bottom edge too). The distance across the line, not down the panorama: where the line runs
+    away from the cameras it is steep, and a small step along it is a large vertical one. Signed by the
+    side of the line the point is on. The line is sampled evenly by direction from the camera's foot.
+    Any pose gives a line: a fit's trial steps go through pitches of negative length (rec8 with six
+    taps: -19 m), which left no line to measure to and stopped the run."""
+    d, hl = max(abs(-pose.W / 2 - pose.cz), 0.05), max(abs(pose.L) / 2, 1.0)
+    xs = np.unique(np.clip(pose.cx + d * np.tan(np.radians(np.linspace(-89.9, 89.9, 800))), -hl, hl))
+    m = pose.angles(np.c_[xs, np.full_like(xs, -pose.W / 2)]) / DEG_PER_PX
+    a, ab = m[:-1], m[1:] - m[:-1]
+    ap = line[:, None, :] / DEG_PER_PX - a[None]
+    t = np.clip((ap * ab).sum(-1) / np.maximum((ab * ab).sum(-1), 1e-12), 0.0, 1.0)
+    off = ap - t[..., None] * ab
+    dist = np.hypot(off[..., 0], off[..., 1])
+    i, j = np.arange(len(line)), np.argmin(dist, axis=1)
+    side = ab[j, 0] * ap[i, j, 1] - ab[j, 1] * ap[i, j, 0]
+    return dist[i, j] * np.where(side < 0, -1.0, 1.0)
+
+
+def near_line_errors(pose: PitchPose, line: np.ndarray | None) -> tuple[float, float]:
+    """(rms, worst) of near_line_px; zeros without a stripe."""
+    if line is None or not len(line):
+        return 0.0, 0.0
+    r = near_line_px(pose, line)
+    return float(np.sqrt((r ** 2).mean())), float(np.abs(r).max())
+
+
+def tap_paint(bg: np.ndarray, pano: Pano, obs: dict, verbose: bool = True) -> tuple[str | None, np.ndarray | None, dict]:
+    """The paint colour whose near-touchline stripe ends at the tapped corner flags: (colour or None when
+    no colour has one, its stripe's points, each colour's halves). On a field with two sports' lines the
+    white mask's "touchline" can be the other sport's (rec8: football in orange, fitted against white
+    because no paint.json said otherwise; the fit sat on a white line 200 px from the orange one).
+    White when it has a clean stripe from every tapped flag, without looking further. Otherwise the
+    colour (TAP_PAINTS) with the most clean halves, white and then the earlier on a tie (rec8's orange
+    paint passes as yellow and as orange): white clean in one half only can be the other sport's line
+    (rec8's white is kept out by its straightness alone, 6.8 and 9.6 px for 4), and is the field's own
+    where the other half is worn or cluttered (rec6). Nothing is looked for with no flag tapped."""
+    flags = [e for e in ("left", "right") if f"{e} corner flag" in obs]
+    found = {}
+    for paint in TAP_PAINTS if flags else ():
+        line, halves = near_stripe(line_mask(bg, paint), pano, obs)
+        found[paint] = (line, halves)
+        if verbose:
+            print(f"  {paint:7s} " + "; ".join(f"{e} {stripe_words(h)}" for e, h in halves.items()), flush=True)
+        if paint == "white" and all(halves[e]["ok"] for e in flags):
+            break
+    n_ok = {p: sum(h["ok"] for h in halves.values()) for p, (_, halves) in found.items()}
+    best = max(found, key=n_ok.get, default=None)  # max keeps the first on a tie
+    info = {p: halves for p, (_, halves) in found.items()}
+    return (best, found[best][0], info) if best and n_ok[best] else (None, None, info)
+
+
+def stripe_words(h: dict) -> str:
+    if "rmsPx" not in h:
+        return f"none ({h['why']})"
+    return (f"{'stripe' if h['ok'] else 'none (' + h['why'] + ')'}: {h['arcDeg']:.0f} deg, straight to {h['rmsPx']:.1f} px,"
+            f" {100 * h['share']:.0f}% painted, {h['flagPx']:.1f} px from the flag")
+
+
+TAP_FIRST_MIN = 6        # the taps alone are fitted first when there are at least this many keypoints ...
+TAP_FIRST_SIZED = 2      # ... this many of them on a box or the circle (corners don't say how big the pitch is)
+SIZED_MARKINGS = tuple(range(5, 20))        # _elements: the centre circle and both ends' boxes and arcs
+SIZE_SCALES = np.geomspace(0.45, 1.6, 81)   # sizes tried for a pitch known by its corners only (fit_taps_alone)
+TAP_FIRST_HEIGHTS = (2.0, 3.0, 4.5, 6.0, 8.0)  # camera heights the taps-alone fit is tried from (START_POSE)
+# With the lines. w3 too: the taps pin it down. Not with the near touchline's stripe in the fit
+# (fit_lines_and_taps): the stripe says what w3 was for, and free it only trades with the camera's height
+# (rec8: 9.9 degrees in a fit on the wrong line; 0.1 to 0.6 on the right one, the height 0.25 m lower).
+TAP_FREE = (0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11)
+
+
+def _to_polyline(x: np.ndarray, y: np.ndarray, p) -> float:
+    """Distance from p to the polyline through (x, y), px: to its segments, so that it changes smoothly
+    as the line moves (to the nearest vertex it wouldn't, and the halfway point is its line's only tap)."""
+    a, b = np.c_[x[:-1], y[:-1]], np.c_[x[1:], y[1:]]
+    ab = b - a
+    t = np.clip(np.einsum("ij,ij->i", np.asarray(p) - a, ab) / np.maximum(np.einsum("ij,ij->i", ab, ab), 1e-9), 0, 1)
+    d = np.linalg.norm(a + t[:, None] * ab - np.asarray(p), axis=1)
+    return float(np.min(d)) if len(d) and np.isfinite(d).any() else 1e4
+
+
+def tap_residuals(pose: PitchPose, pano: Pano, obs: dict) -> np.ndarray:
+    """Taps (name -> panorama px) against the pose, in px: x and y for each
+    keypoint, then each post base's distance from its goal line and the
+    halfway point's from the halfway line."""
+    points = [n for n in obs if not on_a_line(n)]
+    tg = tap_targets(pose)
+    r = []
+    if points:
+        a = pose.angles(np.array([tg[n] for n in points]))
+        x, y = pano.to_px(a[:, 0], a[:, 1])
+        r.append((np.c_[x, y] - np.array([obs[n] for n in points])).ravel())
+    for n in obs:
+        if on_a_line(n):
+            a = pose.angles(tap_line(pose, n))
+            x, y = pano.to_px(a[:, 0], a[:, 1])
+            r.append([_to_polyline(x, y, obs[n])])
+    return np.concatenate(r) if r else np.zeros(0)
+
+
+def tap_errors(pose: PitchPose, pano: Pano, obs: dict) -> dict:
+    """How far each tap is from where the pose puts it, px."""
+    points = [n for n in obs if not on_a_line(n)]
+    res = tap_residuals(pose, pano, obs)
+    return dict(zip(points + [n for n in obs if on_a_line(n)],
+                    np.r_[np.hypot(res[:2 * len(points):2], res[1:2 * len(points):2]), np.abs(res[2 * len(points):])].tolist()))
+
+
+def tap_score(errors: dict) -> float:
+    """One number for a fit's tap errors (median + worst / 4, as jointfit.py search); inf when not finite."""
+    e = np.array(list(errors.values()), float)
+    return float(np.median(e) + e.max() / 4) if len(e) and np.isfinite(e).all() else float("inf")
+
+
+def fit_lines_and_taps(dist: np.ndarray, pano: Pano, v0, obs: dict, near: np.ndarray | None = None,
+                       only=None) -> PitchPose:
+    """The lines and the taps together, from pose vector v0, coarse to fine; with `near` (near_stripe's
+    points) the near touchline's stripe too, and w3 held at 0 (see TAP_FREE). `only`: the markings
+    fitted (_elements' indices), for a format whose boxes aren't the modelled ones (FORMATS)."""
     from scipy.ndimage import map_coordinates
     from scipy.optimize import least_squares
 
-    out = rec / "pitch"
-    pano = Pano()
-    bg = cv2.imread(str(out / "background.png"))
-    taps = {n: t for n, t in json.loads((out / "taps.json").read_text()).items() if not t.get("skipped")}
-    j = json.loads((out / "pitch.json").read_text())
-    (out / "pitch_before_taps.json").write_text(json.dumps(j, indent=1))
-    v = PitchPose([*j["cameraXZ"], j["heightM"], j["rotRad"], *j["tiltRad"], j["lengthM"], j["widthM"],
-                   j["markingScale"], *j.get("warpDeg", [0.0, 0.0])]).vector()
-    points = [n for n in taps if not n.endswith("post base")]
-    posts = [n for n in taps if n.endswith("post base")]
-    obs = {n: np.array(pano.to_px(np.array([taps[n]["yaw"]]), np.array([taps[n]["pitch"]]))).ravel() for n in taps}
-    print(f"{len(points)} tapped keypoints, {len(posts)} post bases")
-    mask = line_mask(bg, paint_colour(rec))
-    dist = cv2.distanceTransform((mask == 0).astype(np.uint8), cv2.DIST_L2, 5)
-    free = [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11]  # w3 too: the taps pin it down
-
-    def tap_resid(pose):
-        tg = tap_targets(pose)
-        r = []
-        if points:
-            a = pose.angles(np.array([tg[n] for n in points]))
-            x, y = pano.to_px(a[:, 0], a[:, 1])
-            r.append((np.c_[x, y] - np.array([obs[n] for n in points])).ravel())
-        for n in posts:
-            s = -1 if n.startswith("left") else 1
-            zz = np.linspace(-pose.W / 2, pose.W / 2, 400)
-            a = pose.angles(np.c_[np.full_like(zz, s * pose.L / 2), zz])
-            x, y = pano.to_px(a[:, 0], a[:, 1])
-            r.append([np.min(np.hypot(x - obs[n][0], y - obs[n][1]))])
-        return np.concatenate(r) / TAP_PX if r else np.zeros(0)
-
+    v, free = np.array(v0, float), list(TAP_FREE)
+    if near is not None:
+        free.remove(11)
+        v[11] = 0.0
     for trunc in (40, 12, 6):
         dt = cv2.GaussianBlur(np.minimum(dist, trunc), (0, 0), max(1.0, trunc / 6))
 
@@ -956,38 +1274,399 @@ def taps_main(rec: Path) -> None:
             p = v.copy()
             p[free] = sub
             pose = PitchPose(p)
-            a = pose.angles(pitch_lines(pose.L, pose.W, pose.k))
+            a = pose.angles(pitch_lines(pose.L, pose.W, pose.k, only=only))
             x, y = pano.to_px(a[:, 0], a[:, 1])
             ok = (x >= 0) & (x < pano.w - 1) & (y >= 0) & (y < pano.h - 1)
             r = np.zeros(len(x))
             r[ok] = map_coordinates(dt, [y[ok], x[ok]], order=1)
-            return np.concatenate([r / trunc, TAP_WEIGHT * tap_resid(pose)])
+            parts = [r / trunc, TAP_WEIGHT * tap_residuals(pose, pano, obs) / TAP_PX]
+            if near is not None:
+                parts.append(NEAR_WEIGHT * near_line_px(pose, near) / TAP_PX)
+            return np.concatenate(parts)
 
         v[free] = least_squares(resid, v[free], loss="soft_l1", f_scale=0.3, x_scale=X_SCALE[free], diff_step=1e-3).x
-    pose = PitchPose(v)
-    res = TAP_PX * tap_resid(pose)
-    for n, e in zip(points + posts, np.r_[np.hypot(res[:2 * len(points):2], res[1:2 * len(points):2]),
-                                         np.abs(res[2 * len(points):])]):
+    return PitchPose(v)
+
+
+# The game's format (pitch/format.json, from the pitch check): which goals stand on the pitch and how long
+# it can be. Corners and touchlines fit a pitch at any size (camera and pitch grown together look the
+# same), and paint only sizes it where the boxes and circle stand out (rec8, painted for several sports:
+# 68 x 40 m for 101 x 60, every size from 60 to 120 m as well on the paint). A goal's width does: on the
+# six bench maps the width both goals' frames fit best is 7.3 to 7.9 m for 7.32 (goal_width_seen).
+# Widths are US Soccer's and the FA's small-sided goals (18.5, 21, 16 and 12 ft); only 11v11's markings
+# are modelled, so the smaller formats are fitted and drawn by their outline and halfway line.
+FORMATS = {"11v11": {"goals": (7.32,), "length": (85.0, 125.0), "markings": None},
+           "9v9": {"goals": (6.40, 4.88), "length": (55.0, 85.0), "markings": (0, 1, 2, 3, 4)},
+           "7v7": {"goals": (5.64, 3.66, 4.88), "length": (40.0, 70.0), "markings": (0, 1, 2, 3, 4)}}
+GOAL_POSTS_M = 0.10        # a frame fits best over its posts' outsides: 7.4 m for 7.32 on the bench
+GOAL_SEEN_WIDTHS = (2.0, 13.0)  # looked for, in the map's own metres (its size isn't known yet)
+# A size the goals put within this of the fit's isn't changed. Where the paint sized the pitch the goals
+# only overrule it when they are far apart: a goal's width reads 3 to 5% differently from one fit of the
+# same pitch to the next (rec3: 7.4 m on its saved map, 7.1 on a five-point fit the paint had sized
+# right at 110.5 m, which the goals then made 115.7), and a size the paint got wrong is wrong by more
+# (rec8: 68 m for 101). Where nothing else sized it (a format without modelled boxes) the goals do.
+GOAL_SIZE_TOL = 0.04
+GOAL_OVER_PAINT_TOL = 0.10
+
+
+def game_format(rec: Path) -> str:
+    path = rec / "pitch" / "format.json"
+    f = json.loads(path.read_text()).get("format") if path.exists() else None
+    return f if f in FORMATS else "11v11"
+
+
+def goal_width_seen(goal_dt: np.ndarray, pano: Pano, pose: PitchPose) -> tuple[float, float, int] | None:
+    """The goals' width in the pose's own metres, whatever its size: the one
+    width whose frame lies best on white structure at both ends, centred
+    near each goal line's middle, the height a third of it (as goals are
+    made; a little slack for the bar). (width, px from white, goals seen),
+    or None when no frame is found. Both ends together: one goal alone also
+    fits its net's stays or one post and a stanchion (rec6's right: 5.8 m
+    as well as 7.4)."""
+    widths = np.arange(GOAL_SEEN_WIDTHS[0], GOAL_SEEN_WIDTHS[1] + 1e-6, 0.1)
+    per = []
+    for side in (-1, 1):
+        d = np.array([min(frame_fit(goal_dt, pano, pose, side * pose.L / 2, z0, w, w / 3 * (1 + up))[0]
+                          for z0 in np.arange(-0.3, 0.31, 0.1) * w for up in (0.0, 0.04, 0.08)) for w in widths])
+        if np.isfinite(d).any():
+            per.append(d)
+    if not per:
+        return None
+    cost = np.max(per, axis=0)
+    i = int(np.argmin(cost))
+    return (float(widths[i]), float(cost[i]), len(per)) if cost[i] <= GOAL_MAX_DIST_PX else None
+
+
+def size_by_goals(goal_dt: np.ndarray, pano: Pano, pose: PitchPose, fmt: str) -> tuple[float, float, float] | None:
+    """(factor to grow the pose by, the goal's real width, its width in the
+    pose's metres): the format's goal that leaves the pitch a length the
+    format has. None without goals in the picture, or when none does."""
+    seen = goal_width_seen(goal_dt, pano, pose)
+    if seen is None:
+        return None
+    lo, hi = FORMATS[fmt]["length"]
+    for gw in FORMATS[fmt]["goals"]:
+        f = (gw + GOAL_POSTS_M) / seen[0]
+        if lo <= f * pose.L <= hi:
+            return f, gw, seen[0]
+    return None
+
+
+def grown(v, f: float) -> np.ndarray:
+    """The same picture from a pitch and camera `f` times the size."""
+    v = PitchPose(v).vector()
+    v[[0, 1, 2, 6, 7]] *= f
+    return v
+
+
+def taps_sized(obs: dict) -> bool:
+    """Do the taps say how big the pitch is: enough keypoints, some of them on a box or the circle?"""
+    points = [n for n in obs if not on_a_line(n)]
+    return len(points) >= TAP_FIRST_MIN and sum("yard" in n or "circle" in n for n in points) >= TAP_FIRST_SIZED
+
+
+def sized_off_paint(dist: np.ndarray, pano: Pano, pose: PitchPose, trunc: float = 40.0) -> float:
+    """How far the boxes and the centre circle lie from the paint, mean px (each point at most `trunc`):
+    the markings that have one size on every pitch, so they tell a pitch from the same corners seen by
+    a lower camera on a smaller one. rec9, five points: 1.1 px on its map, 13 to 16 on fits with the
+    camera 3 m up for 6.2 that sat as well on the corners and on the near touchline's stripe."""
+    from scipy.ndimage import map_coordinates
+
+    a = pose.angles(pitch_lines(pose.L, pose.W, pose.k, only=SIZED_MARKINGS))
+    x, y = pano.to_px(a[:, 0], a[:, 1])
+    ok = (x >= 0) & (x < pano.w - 1) & (y >= 0) & (y < pano.h - 1)
+    return float(np.minimum(map_coordinates(dist, [y[ok], x[ok]], order=1), trunc).mean()) if ok.sum() > 50 else trunc
+
+
+def fit_taps_alone(pano: Pano, v0, obs: dict, dist: np.ndarray | None = None,
+                   length: float | None = None) -> PitchPose | None:
+    """The pose that puts the keypoints on their taps, with no warp: from v0
+    and from START_POSE at several camera heights, the closest. With
+    keypoints on a box or the circle (TAP_FIRST_MIN, TAP_FIRST_SIZED) the
+    taps say it all. With the four corners and none of those (the pitch
+    check's five points) they don't say how big the pitch is: camera and
+    pitch grown together look the same at the corners. The length is then
+    held, and the size searched for where the boxes and the centre circle,
+    which don't grow, lie best on the paint (`dist`, the distance to it).
+    With `length` (a format without modelled boxes) the pitch is left that
+    long: its size is the goals' to say (refit_with_taps).
+    None with too few taps to say, or when no start gives a camera above
+    the ground."""
+    from scipy.optimize import least_squares
+
+    by_size = taps_sized(obs) and length is None
+    if not by_size and ((dist is None and length is None) or not all(n in obs for n in CORNER_TAPS)):
+        return None
+    free, best = ([0, 1, 2, 3, 4, 5, 6, 7] if by_size else [0, 1, 2, 3, 4, 5, 7]), None
+    starts = [PitchPose(v0).vector()]
+    for h in TAP_FIRST_HEIGHTS:
+        starts.append(PitchPose(START_POSE).vector())
+        starts[-1][2] = h
+    for v in starts:
+        v[9:] = 0.0
+
+        def resid(sub, v=v):
+            p = v.copy()
+            p[free] = sub
+            return tap_residuals(PitchPose(p), pano, obs) / TAP_PX
+
+        sol = least_squares(resid, v[free], x_scale=X_SCALE[free], diff_step=1e-3)
+        v[free] = sol.x
+        if v[2] > 0.5 and np.isfinite(sol.cost) and (best is None or sol.cost < best[0]):
+            best = (sol.cost, v.copy())
+    if best is None or by_size:
+        return PitchPose(best[1]) if best else None
+    if length is not None:
+        return PitchPose(grown(best[1], length / best[1][6]))
+    ok = [f for f in SIZE_SCALES if PLAUSIBLE_L[0] <= f * best[1][6] <= PLAUSIBLE_L[1]]
+    return PitchPose(grown(best[1], min(ok, key=lambda f: sized_off_paint(dist, pano, PitchPose(grown(best[1], f)))))) if ok else None
+
+
+def unit_scale(v) -> np.ndarray:
+    """The same pose with its markings at their standard size (k = 1): the camera's place and height and
+    the pitch's size divided by k, which leaves every direction as it was. The tap fits hold k, and their
+    own starts have k = 1; a current fit with another k (rec4cal's adopted map: 1.034) gave the same
+    picture as 105.1 x 62.0 m or 101.6 x 59.9 m, whichever start happened to win."""
+    v = PitchPose(v).vector()
+    v[[0, 1, 2, 6, 7]] /= v[8]
+    v[8] = 1.0
+    return v
+
+
+def refit_with_taps(dist: np.ndarray, pano: Pano, v0, obs: dict, verbose: bool = True,
+                    near: np.ndarray | None = None, goal_dt: np.ndarray | None = None,
+                    fmt: str = "11v11") -> tuple[PitchPose, str]:
+    """The pitch from the lines and the taps: (pose, which start it came
+    from), in metres with the markings at their standard size (unit_scale).
+    Fitted from the current pose and, with enough taps, from the
+    pose the taps alone give; the fit that leaves the taps closer
+    (tap_score) is kept. From a current fit that is far off, the lines
+    hold the refit in the wrong place whatever the taps say: on rec8 (first
+    fit 103 m long, camera 8 m up, taps 327 px off) it settled at 113 x 65
+    m with taps up to 75 px off, and from the taps alone at 102 x 60 m, the
+    size the same field has on rec7 and rec9, with the worst 15 px.
+
+    With `near` (near_stripe's points along the near touchline's paint) the
+    pitch is fitted again with the stripe in every fit, the starts also
+    tried at NEAR_HEIGHTS, and the choice among them by the taps' rms
+    distance plus the stripe's: the taps say little about the ground in
+    front of the cameras (none is there), so a fit can sit on them with the
+    camera at the wrong height and the near touchline far from its paint
+    (rec8: 2.89 m up for 3.6, the taps as close). Rms for both, not the
+    tap score: along the camera's height the fits are nearly as good (rec8's
+    starts end 3.5 to 3.8 m up, tap score plus stripe 13.3 to 13.8 px), and
+    the rms tells the one with a tap 27 px off from those with 21. That fit is kept unless it
+    leaves the taps clearly farther off than the fit without the stripe
+    (NEAR_TAP_WORSE) or doesn't reach the stripe (NEAR_FIT_PX): where the panorama's near edge and the taps can't
+    both be met (rec6, rec9: the stripe costs the centre circle or the
+    corner flags 50 px), the taps are the ones on the far field, where a
+    pixel is metres.
+
+    Taps that don't say how big the pitch is (the pitch check's five
+    points; any taps on a format whose boxes aren't modelled) leave the
+    size to the paint, and then to the goals: with `goal_dt` (the distance
+    to white structure) the fit is grown to where both goals are the
+    format's width (size_by_goals) and fitted once more from there."""
+    only = FORMATS[fmt]["markings"]
+    unsized = not taps_sized(obs) or only is not None
+    by_paint = unsized and only is None  # corners only: the boxes and circle on the paint say which size is right
+    pose, start = _refit_with_taps(dist, pano, v0, obs, verbose, near, by_paint, only,
+                                   None if only is None else float(np.mean(FORMATS[fmt]["length"])))
+    if not unsized or goal_dt is None:
+        return pose, start
+    sized = size_by_goals(goal_dt, pano, pose, fmt)
+    if sized is None:
+        if verbose:
+            print(f"  no {fmt} goals found to size the pitch by: its size is the paint's" if only is None else
+                  f"  no {fmt} goals found to size the pitch by: its SIZE IS NOT KNOWN ({pose.L:.0f} m is a guess)")
+        return pose, start + ("" if only is None else ", size not known")
+    f, gw, seen = sized
+    if verbose:
+        print(f"  goals: {seen:.1f} m wide on this fit, {gw} m in a {fmt} game: the pitch is {f * pose.L:.1f} m long by them")
+    if abs(f - 1) <= (GOAL_OVER_PAINT_TOL if by_paint else GOAL_SIZE_TOL):
+        return pose, start + ", the goals agree on its size"
+    with_near = near if start.endswith("with the near touchline") else None
+    again = fit_lines_and_taps(dist, pano, grown(pose.vector(), f), obs, with_near, only)
+    more = size_by_goals(goal_dt, pano, again, fmt)
+    if more is not None and abs(more[0] - 1) <= 0.15:
+        again = PitchPose(grown(again.vector(), more[0]))  # the picture as fitted, at the goals' size
+    return again, start + f", sized by the goals (was {pose.L:.1f} m long)"
+
+
+def _refit_with_taps(dist, pano, v0, obs, verbose, near, by_paint, only, length) -> tuple[PitchPose, str]:
+
+    def best_of(tried, near):
+        best = None
+        for name, v in tried:
+            pose = fit_lines_and_taps(dist, pano, v, obs, near, only)
+            e = tap_errors(pose, pano, obs)
+            rms, worst = near_line_errors(pose, near)
+            s = tap_score(e) if near is None else float(np.sqrt(np.mean(np.square(list(e.values()))))) + rms
+            s += sized_off_paint(dist, pano, pose) if by_paint else 0.0
+            s = s if pose.h > 0.5 and np.isfinite(s) else float("inf")
+            if verbose:
+                print(f"  from {name}: taps median {np.median(list(e.values())):.1f} px, worst {max(e.values()):.1f}; "
+                      + (f"near touchline rms {rms:.1f} px, worst {worst:.1f}; " if near is not None else "")
+                      + f"pitch {pose.L:.1f} x {pose.W:.1f} m, camera {pose.h:.2f} m up", flush=True)
+            if best is None or s < best[0]:
+                best = (s, pose, name)
+        return best[1], best[2]
+
+    v0 = unit_scale(v0)
+    tried = [("the current fit", v0)]
+    alone = fit_taps_alone(pano, v0, obs, dist, length)
+    if alone is not None:
+        tried.append(("the taps alone", alone.vector()))
+    plain, start = best_of(tried, None)
+    if near is None:
+        return plain, start
+    if verbose:
+        print("  with the near touchline:")
+    name, v = tried[-1]  # the taps alone when there are enough of them, else the current fit
+    pose, start_near = best_of(tried + [(f"{name}, camera {h} m up", np.r_[v[:2], h, v[3:]]) for h in NEAR_HEIGHTS], near)
+    if (pose.h > 0.5 and near_line_errors(pose, near)[0] <= NEAR_FIT_PX
+            and tap_score(tap_errors(pose, pano, obs)) <= NEAR_TAP_WORSE * tap_score(tap_errors(plain, pano, obs))
+            and (not by_paint or sized_off_paint(dist, pano, pose) <= sized_off_paint(dist, pano, plain) + NEAR_SIZED_WORSE_PX)):
+        return pose, start_near + ", with the near touchline"
+    if verbose:
+        print("  the near touchline's paint and the taps can't both be met: the fit without it is kept")
+    return plain, start + ", without the near touchline"
+
+
+def taps_main(rec: Path) -> None:
+    """Refit the pitch with the lines plus tapped keypoints (pitch/taps.json, from
+    pitchtap/server.py), starting from the current pitch.json and from the taps alone
+    (refit_with_taps). Writes pitch.json ("fittedWith": "lines+taps"; the previous fit
+    is kept as pitch_before_taps.json), overlay_taps.jpg, and prints how far each tap
+    ends up from its keypoint.
+
+    The near touchline's painted stripe, found from the tapped corner flags
+    (near_stripe), is fitted too; without a clean one the refit is from the lines and
+    the taps only. Without pitch/paint.json (or with "auto" in it) the paint is the colour whose stripe ends
+    at the flags (tap_paint), and paint.json is written with it so that the goals step
+    and later runs use the same lines."""
+    out = rec / "pitch"
+    pano = Pano()
+    bg = cv2.imread(str(out / "background.png"))
+    taps = {n: t for n, t in json.loads((out / "taps.json").read_text()).items() if not t.get("skipped")}
+    j = json.loads((out / "pitch.json").read_text())
+    (out / "pitch_before_taps.json").write_text(json.dumps(j, indent=1))
+    v = pose_from_json(j).vector()
+    obs = {n: np.array(pano.to_px(np.array([taps[n]["yaw"]]), np.array([taps[n]["pitch"]]))).ravel() for n in taps}
+    unknown = [n for n in obs if not on_a_line(n) and n not in tap_targets(pose_from_json(j))]
+    for n in unknown:
+        print(f"not a point of the pitch, left out: {n}")
+        obs.pop(n)
+    print(f"{sum(not on_a_line(n) for n in obs)} tapped keypoints, {sum(n.endswith('post base') for n in obs)} post bases"
+          + (", the halfway line near the cameras" if HALFWAY_TAP in obs else ""))
+    if paint_colour(rec, "auto") != "auto":
+        paint = paint_colour(rec)
+        mask = line_mask(bg, paint)
+        near, halves = near_stripe(mask, pano, obs)
+        print(f"paint: {paint} (pitch/paint.json)")
+        if near is None:  # worn paint, or the wrong colour in the file (rec8 with "white": the old wrong map, no word why)
+            other = tap_paint(bg, pano, obs, verbose=False)[0]
+            if other not in (None, paint):
+                print(f"WARNING: no clean near touchline in {paint}, but {other} paint has one that ends at the tapped corner"
+                      f" flags. If the football lines are {other}, set it in pitch/paint.json and run this again.")
+    else:
+        print("no paint colour in pitch/paint.json: looking for the one whose near touchline ends at the tapped corner flags")
+        paint, near, info = tap_paint(bg, pano, obs)
+        if paint is None:
+            paint = "white"
+            print("paint: white (no colour has a clean near touchline; paint.json not written)")
+        else:
+            (out / "paint.json").write_text(json.dumps({"paint": paint, "chosenBy": "taps"}, indent=1))
+            print(f"paint: {paint} -> {out / 'paint.json'}")
+        mask, halves = line_mask(bg, paint), info.get(paint, {e: {"ok": False, "why": "flag not tapped"} for e in ("left", "right")})
+    if near is None:
+        print("near touchline: no clean stripe found (" + "; ".join(f"{e}: {h['why']}" for e, h in halves.items())
+              + "): refitting from the lines and the taps only")
+    else:
+        print("near touchline: " + "; ".join(f"{e} {stripe_words(h)}" for e, h in halves.items()) + f"; {len(near)} points")
+    dist = cv2.distanceTransform((mask == 0).astype(np.uint8), cv2.DIST_L2, 5)
+    if fit_taps_alone(pano, unit_scale(v), obs, dist) is None:
+        print("WARNING: these taps don't fix the pitch on their own (not all four corners, and too few box or circle"
+              " keypoints): the refit starts from the current fit only, and is as good as that was.")
+    fmt = game_format(rec)
+    goal_dt = cv2.distanceTransform((white_structures(bg) == 0).astype(np.uint8), cv2.DIST_L2, 5)
+    print(f"format: {fmt}" + ("" if (out / "format.json").exists() else " (no pitch/format.json)"))
+    pose, start = refit_with_taps(dist, pano, v, obs, near=near, goal_dt=goal_dt, fmt=fmt)
+    print(f"kept the fit from {start}")
+    for n, e in tap_errors(pose, pano, obs).items():
         print(f"  {n:30s} {e:5.1f} px from the fit")
+    e = list(tap_errors(pose, pano, obs).values())
     print(f"pitch {pose.L:.1f} x {pose.W:.1f} m, camera {pose.h:.2f} m up, "
-          f"{-pose.cz - pose.W / 2:.2f} m behind the near touchline")
-    (out / "pitch.json").write_text(json.dumps({**pose_json(pose), "fittedWith": "lines+taps"}, indent=1))
-    img = draw(bg, pano, pose)
-    for n in taps:
+          f"{-pose.cz - pose.W / 2:.2f} m behind the near touchline; warp {np.round(pose.warp_json(), 2).tolist()} deg")
+    print(f"taps median {np.median(e):.1f} px, worst {max(e):.1f}; {paint} paint; near touchline "
+          + ("rms {:.1f} px, worst {:.1f} from its paint, by direction".format(*near_line_errors(pose, near))
+             + ("" if start.endswith("with the near touchline") else " (NOT fitted: check overlay_taps.jpg near the cameras)")
+             if near is not None else "not measured (no clean stripe)"))
+    if not plausible(pose) or -pose.cz < pose.W / 2:
+        print("WARNING: this isn't a football pitch seen from beside it"
+              + (" (the camera is inside the pitch)" if -pose.cz < pose.W / 2 else "")
+              + ": the taps don't fix the pitch's size. Tap both corner flags and the keypoints that were skipped.")
+    (out / "pitch.json").write_text(json.dumps({**pose_json(pose), "fittedWith": "lines+taps", "format": fmt,
+                                                "sizedBy": ("goals" if "sized by the goals" in start
+                                                            or ("goals agree" in start and FORMATS[fmt]["markings"] is not None)
+                                                            else "unknown" if "size not known" in start
+                                                            else "taps" if taps_sized(obs) and FORMATS[fmt]["markings"] is None
+                                                            else "paint")}, indent=1))
+    img = draw(bg, pano, pose, FORMATS[fmt]["markings"])
+    for n in obs:
         cv2.drawMarker(img, tuple(int(c) for c in obs[n]), (255, 255, 0), cv2.MARKER_CROSS, 18, 2)
     cv2.imwrite(str(out / "overlay_taps.jpg"), cv2.resize(img, (pano.w // 2, pano.h // 2)), [cv2.IMWRITE_JPEG_QUALITY, 90])
+
+
+def review_points(pose: PitchPose, unseen=()) -> tuple[dict, list]:
+    """Where the fit puts the pitch check's five points (FIVE_POINTS), panorama degrees, and which of
+    them it puts off the panorama. Those are given just inside its edge, to be dragged from there or
+    said not to be seen: they are not where the fit has them, so they can't be kept as they are. The
+    halfway point is where the fit's halfway line is HALFWAY_ABOVE_BOTTOM_DEG above the bottom edge, or
+    at its near end when that is higher in the picture.
+
+    Corners alone fix the pitch only when all four are there (fit_taps_alone). When the fit puts one off
+    the panorama, or the last answer said one can't be seen (`unseen`), the box and circle keypoints the
+    check asked for until 2026-12 are offered too, the ones in the picture: rec8's far corners are above
+    its panorama's top edge, and its three points left gave a 106 x 66 m pitch 95 px off its paint."""
+    tg = tap_targets(pose)
+    ang = {n: pose.angles(np.array([tg[n]]))[0] for n in CORNER_TAPS}
+    a = pose.angles(tap_line(pose, HALFWAY_TAP, 2000))
+    seen = np.flatnonzero((a[:, 1] <= PITCH_RANGE[1] - HALFWAY_ABOVE_BOTTOM_DEG) & (a[:, 1] >= PITCH_RANGE[0])
+                          & (a[:, 0] > YAW_RANGE[0]) & (a[:, 0] < YAW_RANGE[1]))
+    ang[HALFWAY_TAP] = a[seen[0]] if len(seen) else np.array([0.0, PITCH_RANGE[1] - HALFWAY_ABOVE_BOTTOM_DEG])
+    fit, off = {}, []
+    for n in FIVE_POINTS:
+        y, p = float(ang[n][0]), float(ang[n][1])
+        cy = min(max(y, YAW_RANGE[0] + EDGE_MARGIN_DEG), YAW_RANGE[1] - EDGE_MARGIN_DEG)
+        cp = min(max(p, PITCH_RANGE[0] + EDGE_MARGIN_DEG), PITCH_RANGE[1] - EDGE_MARGIN_DEG)
+        if not (YAW_RANGE[0] <= y <= YAW_RANGE[1] and PITCH_RANGE[0] <= p <= PITCH_RANGE[1]) or not np.isfinite([y, p]).all():
+            off.append(n)
+            cy, cp = (cy, cp) if np.isfinite([cy, cp]).all() else (0.0, PITCH_RANGE[0] + EDGE_MARGIN_DEG)
+        fit[n] = {"yaw": round(cy, 3), "pitch": round(cp, 3)}
+    if any(n in off or n in unseen for n in CORNER_TAPS):
+        for n, xz in tg.items():
+            y, p = (float(c) for c in pose.angles(np.array([xz]))[0])
+            if n not in fit and YAW_RANGE[0] < y < YAW_RANGE[1] and PITCH_RANGE[0] < p < PITCH_RANGE[1]:
+                fit[n] = {"yaw": round(y, 3), "pitch": round(p, 3)}
+    return fit, off
 
 
 def review_main(rec: Path) -> None:
     """Export the current fit for review in pitchtap/server.py: every marking
     and goal frame as polylines in panorama degrees, and where the fit puts
-    each tap point. Writes pitch/review.json."""
+    the five points the pitch check asks for (review_points). Writes
+    pitch/review.json."""
     out = rec / "pitch"
     pose = load_pose(rec)
     goals_path = out / "goals.json"
     goals = json.loads(goals_path.read_text())["goals"] if goals_path.exists() else []
     lines = []
-    for e in _elements(pose.L, pose.W, pose.k):
+    fmt = game_format(rec)
+    only = FORMATS[fmt]["markings"]  # a format whose boxes aren't modelled is drawn by its outline and halfway line
+    for i, e in enumerate(_elements(pose.L, pose.W, pose.k)):
+        if only is not None and i not in only:
+            continue
         if e[0] == "seg":
             xz = np.linspace(e[1], e[2], 200)
         else:
@@ -1002,18 +1681,14 @@ def review_main(rec: Path) -> None:
         a = pose.angles3(np.array([[g["x"], z] for z, _ in corners]), [h for _, h in corners])
         frames.append({"side": "left" if g["side"] < 0 else "right", "valid": g["valid"],
                        "widthM": g["width"], "heightM": g["height"], "deg": np.round(a, 3).tolist()})
-    targets = dict(tap_targets(pose))
-    for g in goals:
-        # A rejected goal isn't where a goal is: its post starts where a full-size goal's would be.
-        targets[POST_TAP.format(e="left" if g["side"] < 0 else "right")] = \
-            (g["x"], g["z"] - g["width"] / 2) if g["valid"] else (g["side"] * pose.L / 2, -GOAL_W / 2)
-    names = list(targets)
-    a = pose.angles(np.array([targets[n] for n in names]))
-    fit = {n: {"yaw": round(float(y), 3), "pitch": round(float(p), 3)} for n, (y, p) in zip(names, a)}
+    taps_path = out / "taps.json"
+    taps = json.loads(taps_path.read_text()) if taps_path.exists() else {}
+    fit, off = review_points(pose, [n for n, t in taps.items() if t.get("skipped")])
     (out / "review.json").write_text(json.dumps({
         "pitch": {"lengthM": round(pose.L, 2), "widthM": round(pose.W, 2), "cameraHeightM": round(pose.h, 2),
-                  "fittedWith": json.loads((out / "pitch.json").read_text()).get("fittedWith", "lines")},
-        "lines": lines, "goals": frames, "points": fit,
+                  "fittedWith": json.loads((out / "pitch.json").read_text()).get("fittedWith", "lines"),
+                  "format": fmt, "sizedBy": json.loads((out / "pitch.json").read_text()).get("sizedBy")},
+        "lines": lines, "goals": frames, "points": fit, "pointsOffPanorama": off,
         # background.png's pixels <-> panorama degrees, so a page or app can draw the
         # fit over it: x = (yaw - yawRange[0]) / degPerPx, y = (pitch - pitchRange[0]) / degPerPx
         "panorama": {"image": "background.png", "degPerPx": DEG_PER_PX, "yawRange": list(YAW_RANGE),

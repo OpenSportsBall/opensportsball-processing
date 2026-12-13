@@ -286,6 +286,12 @@ LINE_SEGMENTS = 6       # segments sampled across the game (the same ones refine
 LINE_BG_FRAMES = 9      # median over this many frames per segment: players move, paint doesn't
 LINE_TOPHAT_PX = 31     # at 4K: wider than any line's width, narrower than the gaps between them
 LINE_CONTRAST = 25      # paint is at least this much brighter than the turf around it (grey levels)
+LINE_TEXTURE = 2.5      # ... and this many times the mean of that brightness-over-surroundings around it
+LINE_TEXTURE_PX = 151   # ... over a square this wide at 4K
+TURF_HUES = (15, 95)    # a picture's own turf colour is believed when its hue (OpenCV, 0-180) is in here,
+TURF_HUE_SPAN = 9       # ... turf being within this of it,
+TURF_MIN_SAT = 20       # ... at least this saturated,
+TURF_SHARE = 0.5        # ... and when this share of the lower picture's coloured pixels is
 LINE_MIN_LEN_PX = 150   # a centreline piece this long (4K) is paint, shorter ones are texture
 LINE_POINTS = 8000      # points per phone per segment
 LINE_GATE_PX = (25.0, 8.0)  # fit on points within this of paint at 4K, twice, tightening
@@ -294,23 +300,44 @@ MOUNT_OK_PX = 1.5       # a segment whose lines agree to this median (4K) is on 
 
 
 def phone_backgrounds(rec: Path, devs: dict, report: dict, flip: list[bool], seg: int,
-                      width: int = SRC_W) -> tuple[np.ndarray, np.ndarray] | None:
+                      width: int = SRC_W, within: tuple[float, float] | None = None
+                      ) -> tuple[np.ndarray, np.ndarray] | None:
     """Median frames of Main and Secondary over one segment (each in its
-    own image, upright), or None for a segment too short to sample."""
+    own image, upright), or None for a segment too short to sample. `within`:
+    only between these times of Main's segment (the stretch the mount stood still for)."""
     o = report["segments"][seg]["offsetS"]
     ms, ss = devs["main"]["segments"][seg], devs["secondary"]["segments"][seg]
     dur = min(ms["durationMs"], ss["durationMs"]) / 1000 - abs(o)
-    if dur < 60:
+    t0, t1 = max(0.0, -o) + 10, max(0.0, -o) + dur - 10
+    if within:
+        t0, t1 = max(t0, within[0]), min(t1, within[1])
+    if dur < 60 or t1 - t0 < 40:
         return None
-    t0 = max(0.0, -o) + 10
     out = []
     for key, off, fl in ((ms["objectKey"], 0.0, flip[0]), (ss["objectKey"], o, flip[1])):
         st = [f for f in phase0.grabs([lambda t=t: phase0.frame_at(rec / key, t + off, width, fl)
-                                       for t in np.linspace(t0, t0 + dur - 20, LINE_BG_FRAMES)]) if f is not None]
+                                       for t in np.linspace(t0, t1, LINE_BG_FRAMES)]) if f is not None]
         if len(st) < 3:
             return None
         out.append(np.median(np.stack(st), 0).astype(np.uint8))
     return out[0], out[1]
+
+
+def turf_mask(bg: np.ndarray) -> np.ndarray:
+    """1 where the picture is turf: green, or the colour this picture's own turf is. Floodlit turf
+    isn't green to the phone (rec8: hue 18-35, where green starts at 30, and half as saturated), so
+    the colour most of the lower picture has is taken too, when it is a yellow-green to green."""
+    hsv = cv2.cvtColor(bg, cv2.COLOR_BGR2HSV)
+    h, sat, v = hsv[..., 0].astype(int), hsv[..., 1].astype(int), hsv[..., 2]
+    grass = (h > 30) & (h < 95) & (sat > 50)
+    low = hsv[bg.shape[0] * 2 // 5:].reshape(-1, 3)[::17]
+    low = low[(low[:, 2] > 40) & (low[:, 2] < 230) & (low[:, 1] > TURF_MIN_SAT)]
+    if len(low) > 1000:
+        h0, s0 = float(np.median(low[:, 0])), float(np.median(low[:, 1]))
+        near = np.abs(low[:, 0] - h0) <= TURF_HUE_SPAN
+        if TURF_HUES[0] <= h0 <= TURF_HUES[1] and near.mean() >= TURF_SHARE:
+            grass |= (np.abs(h - h0) <= TURF_HUE_SPAN) & (sat > max(TURF_MIN_SAT, 0.5 * s0)) & (v > 40)
+    return grass.astype(np.uint8)
 
 
 def paint_lines(bg: np.ndarray) -> np.ndarray:
@@ -318,12 +345,14 @@ def paint_lines(bg: np.ndarray) -> np.ndarray:
     s = bg.shape[1] / SRC_W
     g = cv2.cvtColor(bg, cv2.COLOR_BGR2GRAY)
     k = max(3, int(LINE_TOPHAT_PX * s) | 1)
-    m = (cv2.morphologyEx(g, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
-         > LINE_CONTRAST).astype(np.uint8)
+    th = cv2.morphologyEx(g, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    # Brighter than the turf's own grain too: lit from low floodlights the blades glint (rec8's
+    # Secondary: a fifth of the picture passes LINE_CONTRAST), where by day the grain is far under it.
+    kt = max(3, int(LINE_TEXTURE_PX * s) | 1)
+    m = (th > np.maximum(LINE_CONTRAST, LINE_TEXTURE * cv2.blur(th.astype(np.float32), (kt, kt)))).astype(np.uint8)
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     # Only on the turf: paint is surrounded by it (not floodlights, kits, sky).
-    hsv = cv2.cvtColor(bg, cv2.COLOR_BGR2HSV)
-    grass = ((hsv[..., 0] > 30) & (hsv[..., 0] < 95) & (hsv[..., 1] > 50)).astype(np.uint8)
+    grass = turf_mask(bg)
     kk = max(3, int(61 * s) | 1)
     m &= cv2.morphologyEx(grass, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kk, kk)))
     skel = np.zeros_like(m)
@@ -750,12 +779,178 @@ class NV12Encoder:
             raise RuntimeError(f"the video encoder exited with {rc}")
 
 
+LEVEL_MAX_DEG = 20.0   # a mount isn't tipped further than this: a larger turn means a bad reading
+LEVEL_AGREE_DEG = 3.0  # the two phones' readings of "down" agree this closely (bench: within 1 deg)
+
+
+def mount_readings(dev: dict) -> list[dict]:
+    """A phone's gravity readings on the mount ({pitchDeg, rollDeg,
+    uprightRotationDeg}): the ones taken as its settings locked
+    ("settled"); the device's own `orientation` only when it has no
+    locks (recordings from before them), since with locks it may be from
+    before the phone was on the mount (rec8 Main: 44 deg down, on its
+    side; rec9 Secondary: 16 deg down, rolled 11)."""
+    locks = [l.get("orientation") for l in dev.get("settingsLocks") or [] if l.get("reason") == "settled"]
+    return [o for o in (locks if locks else [dev.get("orientation")])
+            if o and o.get("pitchDeg") is not None and o.get("rollDeg") is not None]
+
+
+def sensed_down(dev: dict) -> np.ndarray | None:
+    """Which way is down in this phone's upright frame (x right, y down, z
+    forward), from its gravity readings on the mount (mount_readings);
+    None without a usable one. Their median (rec9's first was 2 deg off
+    the rest). Only readings with the phone the right way up: how an
+    upside-down phone's tilt and roll turn into its upright frame hasn't
+    been checked."""
+    obs = [o for o in mount_readings(dev) if o.get("uprightRotationDeg") == 0]
+    if not obs:
+        return None
+    # pitchDeg < 0 looks down; rollDeg turns the other way to Camera's (as jointfit.rough_rotation).
+    p, r = -np.radians([o["pitchDeg"] for o in obs]), -np.radians([o["rollDeg"] for o in obs])
+    g = np.median(np.stack([np.sin(r) * np.cos(p), np.cos(r) * np.cos(p), np.sin(p)], -1), axis=0)
+    return g / np.linalg.norm(g)
+
+
+MOUNT_STEP_S = 60.0      # each phone's view is compared this often
+MOUNT_W = 960            # ... at this width
+MOUNT_MOVED_PX = 15.0    # the view has moved when what it shows has shifted this far (px at 4K, about 0.4 deg)
+MOUNT_MIN_MATCHES = 25   # fewer features in common with the stretch's first view: not judged
+MOUNT_MIN_S = 120.0      # a stretch shorter than this isn't the mount's position (a phone still in someone's hand)
+
+
+def segment_starts(devs: dict) -> list[float]:
+    """Where each of Main's segments starts, in seconds from its first."""
+    return [float(x) for x in np.cumsum([0.0] + [s["durationMs"] / 1000 for s in devs["main"]["segments"]])[:-1]]
+
+
+def view_shift(ref, cur) -> float | None:
+    """How far (px at MOUNT_W) what a phone shows has shifted between two frames' features: the median
+    over what both show, which the things that stand still decide. None with too little in common."""
+    if ref[1] is None or cur[1] is None or len(ref[0]) < 2 or len(cur[0]) < 2:
+        return None
+    good = [m[0] for m in cv2.BFMatcher().knnMatch(ref[1], cur[1], k=2)
+            if len(m) == 2 and m[0].distance < 0.7 * m[1].distance]
+    if len(good) < MOUNT_MIN_MATCHES:
+        return None
+    d = np.array([np.subtract(cur[0][g.trainIdx].pt, ref[0][g.queryIdx].pt) for g in good])
+    return float(np.hypot(*np.median(d, axis=0)))
+
+
+def split_stretches(times: list[float], feats: list[dict], end: float) -> list[list[float]]:
+    """[from, to] spans (Main's seconds) over which neither phone's view moved: `feats` are each
+    time's features per phone ({role: (keypoints, descriptors)}). A view has moved when it is
+    MOUNT_MOVED_PX from the stretch's first view and the next look agrees (one look alone is someone
+    walking past the lens, or a knock the mount swung back from), or when it has nothing in common
+    with the first view and is the same as the next look (the first was from a phone still in
+    someone's hand); the stretch ends halfway between the last look that matched and the first
+    that didn't."""
+    def moved(i, j):
+        sh = [view_shift(feats[i][r], feats[j][r]) for r in feats[i]]
+        sh = [x for x in sh if x is not None]
+        return (max(sh) * SRC_W / MOUNT_W > MOUNT_MOVED_PX) if sh else None
+
+    out, ref, last, start = [], 0, 0, 0.0
+    for i in range(1, len(times)):
+        m = moved(ref, i)
+        if m is False:
+            last = i
+            continue
+        if m is None:  # nothing in common with the stretch's first view: a new view if it lasts
+            if i + 1 >= len(times) or moved(i, i + 1) is not False:
+                continue
+        else:
+            nxt = next((j for j in range(i + 1, len(times)) if moved(ref, j) is not None), None)
+            if nxt is not None and not moved(ref, nxt):
+                continue  # back where it was at the next look
+        cut = (times[last] + times[i]) / 2
+        out.append([round(start, 1), round(cut, 1)])
+        ref, last, start = i, i, cut
+    return out + [[round(start, 1), round(end, 1)]]
+
+
+def mount_stretches(rec: Path, devs: dict, report: dict, flip: list[bool], covered: list[int]) -> list[list[float]]:
+    """The spans of the game (Main's seconds from its first segment) over which the mount stood
+    still, from a look through each phone every MOUNT_STEP_S. One calibration holds for one of
+    them only: rec8's mount was turned 6 deg 6.6 minutes in, the phones not quite together, and
+    cameras fitted on frames from both sides of that left the painted lines 20-25 px apart at the
+    seam for the whole game."""
+    starts, looks = segment_starts(devs), []
+    for sg in covered:
+        o = report["segments"][sg]["offsetS"]
+        ms, ss = devs["main"]["segments"][sg], devs["secondary"]["segments"][sg]
+        dur = min(ms["durationMs"], ss["durationMs"]) / 1000 - abs(o)
+        for t in np.arange(max(0.0, -o) + 5.0, max(0.0, -o) + dur - 5.0, MOUNT_STEP_S):
+            looks.append((starts[sg] + float(t), rec / ms["objectKey"], float(t), rec / ss["objectKey"], float(t + o)))
+    if len(looks) < 3:
+        return [[0.0, starts[-1] + devs["main"]["segments"][-1]["durationMs"] / 1000]] if starts else []
+    sift = cv2.SIFT_create(nfeatures=3000)
+
+    def look(path, t, fl):
+        try:
+            f = phase0.frame_at(path, t, MOUNT_W, fl)
+        except Exception:  # a segment that isn't on this disk
+            f = None
+        return ((), None) if f is None else sift.detectAndCompute(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), None)
+
+    feats = phase0.grabs([lambda L=L: {"main": look(L[1], L[2], flip[0]), "secondary": look(L[3], L[4], flip[1])}
+                          for L in looks])
+    last = covered[-1]
+    end = starts[last] + devs["main"]["segments"][last]["durationMs"] / 1000
+    return split_stretches([L[0] for L in looks], feats, end)
+
+
+def calibrated_span(rec: Path) -> list[float] | None:
+    """[from, to] in Main's seconds that phase0/cameras.json was fitted on, when the mount was found
+    to have moved during the game (None otherwise: the cameras are for all of it)."""
+    cache = rec / "phase0" / "cameras.json"
+    mount = json.loads(cache.read_text()).get("mount") if cache.exists() else None
+    return mount["calibratedOn"] if mount and mount.get("moved") else None
+
+
+def level(cm: Camera, cs: Camera, devs: dict) -> tuple[Camera, Camera, dict | None]:
+    """Both cameras turned together so the world's y axis is the phones'
+    gravity sensors' "down". The stitcher's frame is level only by its own
+    guess: rec8's was tipped 4.6 deg forward, which put the far touchline
+    on the pitch panorama's top edge and the far corners beyond it, and
+    the lens offset (Camera) takes the ground to be level in this frame.
+    Turned by the shortest way, so the middle of the view stays ahead.
+    The sensors are good to a degree or so (against the fitted pitch's
+    tilt: within 0.5 deg on rec4cal, rec6, rec7 and rec9, 2 deg on rec3
+    and rec8); the pitch fit keeps its own tilt for what is left. The
+    cameras come back as they were, with None, when no phone has a usable
+    reading, the phones disagree, or the turn is too large to believe."""
+    downs = {role: cam.R @ g for role, cam in (("main", cm), ("secondary", cs))
+             if (g := sensed_down(devs.get(role) or {})) is not None}
+    if not downs:
+        print("not levelled: no gravity reading from a phone the right way up")
+        return cm, cs, None
+    v = list(downs.values())
+    if len(v) == 2 and (apart := float(np.degrees(np.arccos(np.clip(v[0] @ v[1], -1, 1))))) > LEVEL_AGREE_DEG:
+        print(f"not levelled: the phones' gravity readings are {apart:.1f} deg apart")
+        return cm, cs, None
+    g = np.mean(v, axis=0)
+    g /= np.linalg.norm(g)
+    axis = np.cross(g, [0.0, 1.0, 0.0])
+    turn = float(np.degrees(np.arctan2(np.linalg.norm(axis), g[1])))
+    if turn > LEVEL_MAX_DEG:
+        print(f"not levelled: the gravity readings are {turn:.1f} deg from the stitch's level")
+        return cm, cs, None
+    G = cv2.Rodrigues(axis / max(np.linalg.norm(axis), 1e-12) * np.radians(turn))[0] if turn > 1e-9 else np.eye(3)
+    info = {"turnDeg": round(turn, 2), "forwardDeg": round(float(np.degrees(np.arcsin(g[2]))), 2),
+            "rollDeg": round(float(np.degrees(np.arcsin(-g[0]))), 2), "from": sorted(downs)}
+    print(f"levelled to gravity ({', '.join(info['from'])}): the stitch was tipped {info['forwardDeg']:+.1f} deg forward,"
+          f" rolled {info['rollDeg']:+.1f}")
+    return (Camera(*cm.ref[:5], G @ cm.R, t=G @ cm.t), Camera(*cs.ref[:5], G @ cs.R, t=G @ cs.t), info)
+
+
 def setup_cameras(rec: Path, report: dict, devs: dict, flip: list[bool]) -> tuple[Camera, Camera]:
     """Main's and Secondary's cameras, for upright frames: the panorama
-    stitcher on segment 0, refined at REF_W on matches from frames across
-    the game, then on the painted lines (refine_lines). Cached in
-    phase0/cameras.json (delete it to recompute; files from before the
-    line fit have no lens offset and load as before)."""
+    stitcher on segment 0, levelled to the phones' gravity sensors
+    (level), refined at REF_W on matches from frames across the game, then
+    on the painted lines (refine_lines). Cached in phase0/cameras.json
+    (delete it to recompute; files from before the line fit have no lens
+    offset and load as before, and ones from before the levelling stay in
+    the stitcher's frame)."""
     cache = rec / "phase0" / "cameras.json"
     if cache.exists():
         j = json.loads(cache.read_text())
@@ -767,26 +962,47 @@ def setup_cameras(rec: Path, report: dict, devs: dict, flip: list[bool]) -> tupl
     # ones Secondary has all of (it may have stopped early).
     cal = report.get("calibrationSegment", 0)
     covered = phase0.covered_segments(json.loads((rec / "manifest.json").read_text()), report)
-    s0 = report["segments"][cal]
-    m0 = devs["main"]["segments"][cal]
-    sec0 = devs["secondary"]["segments"][cal]
-    dur = min(m0["durationMs"], sec0["durationMs"]) / 1000 - abs(s0["offsetS"]) - 1
-    t0 = max(0.0, -s0["offsetS"]) + 0.5
-    t1 = t0 + dur - 0.5
-    # The frames phase0 calibrated on: from after both phones settled
-    # (before, one may still have been in someone's hand).
-    t0 = max(t0, min(report.get("calibrationFromS", t0), t1))
-    pairs = phase0.grabs([lambda t=t: (phase0.frames_at(rec / m0["objectKey"], t, 1, FPS, CAL_W, flip[0])[0],
-                                       phase0.frames_at(rec / sec0["objectKey"], t + s0["offsetS"], 1, FPS, CAL_W,
-                                                        flip[1])[0])
-                          for t in np.linspace(t0, t1, phase0.CALIB_FRAMES)])
-    st, cal = phase0.calibrate(pairs, phase0.expected_focals(devs["secondary"], devs["main"], CAL_W))
-    if st is None:
-        sys.exit("calibration failed: no frame pair gave a stitch these lenses could have made")
-    cams = st.cameras()  # order [secondary, main]
-    print(f"stitcher: {cal['angleBetweenDeg']} deg apart, focal {cal['focalPx']} @ {CAL_W}")
+    # One calibration is for one position of the mount: the longest stretch it stood still for.
+    starts = segment_starts(devs)
+    stretches = mount_stretches(rec, devs, report, flip, covered or [cal])
+    a, b = max(stretches, key=lambda x: x[1] - x[0]) if stretches else (0.0, np.inf)
+    # A short stretch (a phone still in someone's hand at the start: phase0's calibrationFromS is
+    # for that) isn't a moved mount: the calibration goes on as it always has.
+    moved = sum(x[1] - x[0] >= MOUNT_MIN_S for x in stretches) > 1
 
-    cm, cs = Camera.from_stitcher(cams[1]), Camera.from_stitcher(cams[0])
+    def inside(sg: int) -> tuple[float, float]:
+        """The part of Main's segment `sg` (its own seconds) in the chosen stretch, a margin in."""
+        return a - starts[sg] + MOUNT_STEP_S / 2, b - starts[sg] - MOUNT_STEP_S / 2
+
+    if moved:
+        others = [x for x in stretches if x != [a, b] and x[1] - x[0] >= MOUNT_MIN_S]
+        print(f"the mount moved during the game: still for {', '.join(f'{x[0]:.0f}-{x[1]:.0f} s' for x in stretches)};"
+              f" the cameras are fitted on {a:.0f}-{b:.0f} s")
+        if others:
+            print("WARNING: the cameras don't fit " + ", ".join(f"{x[0]:.0f}-{x[1]:.0f} s" for x in others)
+                  + " of the game: the mount stood differently then")
+        def room(sg: int) -> float:  # seconds of segment `sg` in the stretch
+            return min(inside(sg)[1], devs["main"]["segments"][sg]["durationMs"] / 1000) - max(0.0, inside(sg)[0])
+
+        covered = [sg for sg in covered if room(sg) >= 60] or covered
+    def stitch_on(sg: int):
+        """The stitcher on frame pairs from segment `sg` (phase0.calibrate), or (None, None)."""
+        so, mo, seco = report["segments"][sg], devs["main"]["segments"][sg], devs["secondary"]["segments"][sg]
+        dur = min(mo["durationMs"], seco["durationMs"]) / 1000 - abs(so["offsetS"]) - 1
+        t0 = max(0.0, -so["offsetS"]) + 0.5
+        t1 = t0 + dur - 0.5
+        # The frames phase0 calibrated on: from after both phones settled
+        # (before, one may still have been in someone's hand).
+        if sg == report.get("calibrationSegment", 0):
+            t0 = max(t0, min(report.get("calibrationFromS", t0), t1))
+        if moved:
+            t0, t1 = max(t0, min(inside(sg)[0], t1)), min(t1, max(inside(sg)[1], t0))
+        pairs = phase0.grabs([lambda t=t: (phase0.frames_at(rec / mo["objectKey"], t, 1, FPS, CAL_W, flip[0])[0],
+                                           phase0.frames_at(rec / seco["objectKey"], t + so["offsetS"], 1, FPS, CAL_W,
+                                                            flip[1])[0])
+                              for t in np.linspace(t0, t1, phase0.CALIB_FRAMES)])
+        return phase0.calibrate(pairs, phase0.expected_focals(devs["secondary"], devs["main"], CAL_W))
+
     covered = covered or [cal]
     fit_calls = []
     sampled = sorted({covered[round(x)] for x in np.linspace(0, len(covered) - 1, LINE_SEGMENTS)})
@@ -796,6 +1012,8 @@ def setup_cameras(rec: Path, report: dict, devs: dict, flip: list[bool]) -> tupl
         for t in (40.0, 140.0):
             if t + abs(o) + 1 > dur:  # the last segment can be short
                 continue
+            if moved and not inside(sg)[0] <= t <= inside(sg)[1]:
+                continue
             fit_calls.append(lambda sg=sg, t=t, o=o: (
                 phase0.frames_at(rec / devs["main"]["segments"][sg]["objectKey"], t, 1, FPS, REF_W, flip[0])[0],
                 phase0.frames_at(rec / devs["secondary"]["segments"][sg]["objectKey"], t + o, 1, FPS, REF_W,
@@ -803,6 +1021,30 @@ def setup_cameras(rec: Path, report: dict, devs: dict, flip: list[bool]) -> tupl
     fit_pairs = phase0.grabs(fit_calls)
     matches = match_pairs(fit_pairs)
     ps = np.concatenate([x[0] for x in matches]); pm = np.concatenate([x[1] for x in matches])
+    # Levelled before the refinements: they keep Main as the world reference, and the lens offset
+    # fitted on the lines takes the ground to be level in this frame.
+    def stitched(sg: int):
+        st, info = stitch_on(sg)
+        if st is None:
+            return None
+        cams = st.cameras()  # order [secondary, main]
+        cm, cs, levelled = level(Camera.from_stitcher(cams[1]), Camera.from_stitcher(cams[0]), devs)
+        e = transfer_error(cm, cs, ps, pm)
+        return float(np.median(np.minimum(e, 40.0))), cm, cs, levelled, info, sg
+
+    if moved:
+        # The segment phase0 stitched on may be from before the move, and one segment's stitch can be
+        # a poor one (rec8's segment 1: focal 451 for 368, the phones 69 deg apart for 79): the
+        # stretch's fullest segments are each stitched, and the stitch that carries what both phones
+        # see across best is kept.
+        tries = [x for x in (stitched(sg) for sg in sorted(covered, key=room, reverse=True)[:3]) if x]
+    else:
+        tries = [x for x in (stitched(cal),) if x]
+    if not tries:
+        sys.exit("calibration failed: no frame pair gave a stitch these lenses could have made")
+    _, cm, cs, levelled, info, cal = min(tries, key=lambda x: x[0])
+    print(f"stitcher: {info['angleBetweenDeg']} deg apart, focal {info['focalPx']} @ {CAL_W}"
+          + (f" (segment {cal}, the best of {len(tries)})" if moved else ""))
     before = transfer_error(cm, cs, ps, pm)
     (cm, cs), n = refine(cm, cs, matches)
     after = transfer_error(cm, cs, ps, pm)
@@ -814,7 +1056,7 @@ def setup_cameras(rec: Path, report: dict, devs: dict, flip: list[bool]) -> tupl
 
     data = []
     for sg in sampled:
-        bgs = phone_backgrounds(rec, devs, report, flip, sg)
+        bgs = phone_backgrounds(rec, devs, report, flip, sg, within=inside(sg) if moved else None)
         if bgs is None:
             continue
         d = LineData(sg, *bgs)
@@ -833,6 +1075,10 @@ def setup_cameras(rec: Path, report: dict, devs: dict, flip: list[bool]) -> tupl
             print(f"WARNING: the mount moved: segments {info['mountMoved']} don't line up with this calibration")
     else:
         print("line fit skipped: too little paint in the overlap")
+    if levelled:
+        out["levelled"] = levelled
+    if stretches:
+        out["mount"] = {"stretches": stretches, "calibratedOn": [a, b], "moved": moved}
     cache.write_text(json.dumps(out))
     return cm, cs
 
