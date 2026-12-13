@@ -1859,6 +1859,14 @@ infrastructure work is tracked in the main repo's `docs/BACKLOG.md`.
       `tests/test_pitch_taps.py` (5); the suite passes (247;
       test_pitch_regression's 4 known failures unchanged). Not run: the
       engine's pitch check end to end.
+      Goal sizing on a fit of any size (2026-12-13): a fit from an
+      outline and five points has nothing holding its size, and the
+      same start came out 132 m on a Mac and 237 m on CI's Linux. At
+      237 m a 7.32 m goal is 17 m in the fit's metres, outside the
+      widths `goal_width_seen` looks for, so the pitch was left 237 m
+      long. `size_by_goals` now brings a pose outside the format's
+      lengths to the middle of them first: 103.7 x 61.1 m from the
+      237 m fit.
 - [ ] Ball labelling: `labelset.py` (300 random moments, RF-DETR
       suggestions, stitched panoramas; unlabelled frames turned into
       both-phone moments) and `label/server.py` (local page: panorama

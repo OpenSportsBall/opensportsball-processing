@@ -441,12 +441,22 @@ def test_a_pitch_with_no_boxes_is_sized_by_its_goals():
     obs = five(true, pano)
     plain, _ = P.refit_with_taps(dist, pano, WRONG, obs, verbose=False)
     pose, start = P.refit_with_taps(dist, pano, WRONG, obs, verbose=False, goal_dt=goals_dt(true, pano, 7.32))
-    # Where the outline's fit lands by itself depends on the machine's arithmetic (close on Linux, far
-    # off on a Mac): the goals have to be named only when they were needed.
-    assert "goals" in start or plain.L == pytest.approx(true.L, rel=P.GOAL_OVER_PAINT_TOL), start
+    assert "goals" in start, start
     assert pose.L == pytest.approx(true.L, rel=0.04) and pose.h == pytest.approx(true.h, rel=0.05)
     assert max(P.tap_errors(pose, pano, obs).values()) < 8.0
     assert abs(plain.L - true.L) > abs(pose.L - true.L) or "agree" in start
+
+
+def test_goals_size_a_fit_that_came_out_far_too_big_or_small():
+    """Nothing holds the size of a fit from an outline and five points: the same start gave 132 m on a
+    Mac and 237 m on Linux, and at 237 m the goals were wider than any width looked for."""
+    true = P.PitchPose(POSE)
+    pano = P.Pano()
+    dt = goals_dt(true, pano, 7.32)
+    for k in (2.33, 1.3, 0.4):
+        f, gw, seen = P.size_by_goals(dt, pano, P.PitchPose(P.grown(true.vector(), k)), "11v11")
+        assert gw == 7.32 and f * k == pytest.approx(1.0, rel=0.04), (k, f)
+        assert seen == pytest.approx(7.42 * k, rel=0.04)
 
 
 def test_a_nine_a_side_pitch_is_fitted_by_its_outline_and_sized_by_its_goals():

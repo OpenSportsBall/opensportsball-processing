@@ -1340,15 +1340,23 @@ def goal_width_seen(goal_dt: np.ndarray, pano: Pano, pose: PitchPose) -> tuple[f
 def size_by_goals(goal_dt: np.ndarray, pano: Pano, pose: PitchPose, fmt: str) -> tuple[float, float, float] | None:
     """(factor to grow the pose by, the goal's real width, its width in the
     pose's metres): the format's goal that leaves the pitch a length the
-    format has. None without goals in the picture, or when none does."""
-    seen = goal_width_seen(goal_dt, pano, pose)
+    format has. None without goals in the picture, or when none does.
+
+    A fit whose size nothing held can come out any size (an outline and five
+    points: 132 m on a Mac and 237 m on Linux from the same start, the same
+    picture both), and at 237 m a 7.32 m goal is 17 m wide in the fit's
+    metres, outside the widths looked for. So a pose longer or shorter than
+    the format's pitches is first brought to the middle of them."""
+    lo, hi = FORMATS[fmt]["length"]
+    pre = 1.0 if lo <= pose.L <= hi else (lo + hi) / 2 / pose.L
+    at = pose if pre == 1.0 else PitchPose(grown(pose.vector(), pre))
+    seen = goal_width_seen(goal_dt, pano, at)
     if seen is None:
         return None
-    lo, hi = FORMATS[fmt]["length"]
     for gw in FORMATS[fmt]["goals"]:
         f = (gw + GOAL_POSTS_M) / seen[0]
-        if lo <= f * pose.L <= hi:
-            return f, gw, seen[0]
+        if lo <= f * at.L <= hi:
+            return f * pre, gw, seen[0] / pre
     return None
 
 
