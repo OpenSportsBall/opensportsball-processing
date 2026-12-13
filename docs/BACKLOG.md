@@ -237,33 +237,52 @@ infrastructure work is tracked in the main repo's `docs/BACKLOG.md`.
         at 0.851) and the locked stretch is as sharp as the best autofocus
         frames, corners included; the lock came only at 34.6 s of 40.
         Unverified (scratch measurements); not yet seen on a game.
-- [ ] A tripod moved mid-recording (asked 2026-11-19). The pitch is
-      fitted once, on one segment about a quarter of the way in
-      (`engine.sample_clip`), and used for the whole game. If the
-      tripod is bumped or carried, both phones turn together: the
-      sync's mount check and `refine_lines`' `mountMoved` compare the
-      phones with each other and see nothing, and every panorama angle
-      then points at other grass for the rest of the game (a 1 deg turn
-      moves the far touchline by over a metre). Nothing detects or
-      corrects it today (from reading the code and these docs; not yet
-      seen or tested on a recording).
-      - Detect: `setup_cameras` already makes a median background per
-        phone in 6 segments (`follow.phone_backgrounds`). Compare each
-        one's paint with the fitted pitch drawn through the cameras; a
-        jump between two segments is a move. Finding when inside a
-        segment needs frames within it. The manifest's gravity sensors
-        may show a tilt for free, but not a turn about the vertical.
-      - Correct: a pitch pose per stretch between moves, refitted from
-        the approved pitch (same pitch, new camera pose: a rotation, plus
-        a translation if the tripod was carried), with nothing asked
-        again unless the refit fails its check. Everything that reads
-        `pitch.json` (`ball.py`, `offpitch.py`, `phases.py`, `play.py`,
-        `follow.py` among them) then reads the pose for its time.
-      - Test footage: none has a known move. Either record one (turn the
-        tripod a few degrees at a noted time) or shift a recording's
-        second half through a known rotation.
-      Done when a recording with a known move is flagged at the right
-      segment and the pitch after it is as close to its paint as before.
+- [ ] Cameras and pitch for every stretch of a game whose mount moved
+      (asked 2026-11-19 as "a tripod moved mid-recording"; rewritten
+      2026-12-12). One `phase0/cameras.json` and one `pitch/pitch.json`
+      are used for the whole game, and both hold only while the mount
+      stands still. rec8's moved twice: 6 deg at 395 s, and about 31 px
+      at 4K in Main somewhere between 1140 and 2850 s.
+      - Done (2026-12-11): the move is found before calibrating
+        (`follow.mount_stretches`: a look through each phone every 60 s)
+        and the cameras are fitted on the longest still stretch only,
+        with a WARNING for the others and `mount` (stretches,
+        calibratedOn, moved) in cameras.json. The other stretches are
+        still drawn and tracked with cameras that don't fit them.
+      - Cameras per stretch: `setup_cameras` run on each still stretch
+        of `MOUNT_MIN_S` or more, and cameras.json holding a list
+        (stretch, main, secondary, lineFit, levelled) with a lookup by
+        Main's time (`follow.cameras_at(rec, t)`). The time before the
+        first long stretch (a phone in hand) takes the first's.
+      - Pitch per stretch, nothing asked again: the approved map and
+        its taps are for one stretch's panorama. For another, carry the
+        taps over by the rotation between the two stretches' panoramas
+        (features both show; done by hand for rec8's November taps,
+        2.2 px median on 6000 features) and refit (`pitch.py taps`,
+        `goals`). Ask the user only if the refit fails its check. A
+        translation too if the mount was carried, not turned.
+      - Everything that reads the one calibration or the one map reads
+        the one for its time: `pitch.background`, `ball.py`,
+        `ballpath.py`, `offpitch.py`, `phases.py`, `play.py`,
+        `teams.py`, `follow.py`'s render and `pano.py`, `jointfit.py`,
+        `engine.py`'s steps and their caches (keyed by stretch), and
+        `bench.py`'s inputs. A clip that straddles a move is cut at it.
+      - Tell the user: an engine event and a line in the pitch check
+        when the mount moved, with the times, in place of the printed
+        warning.
+      - The move's time to the second: the looks are 60 s apart and the
+        cut is put halfway between two; search between them.
+      - Not covered by the check today: a slow drift, a pole swaying in
+        wind, a move in a part with one phone's video only (rec8's
+        second move was seen in Main alone).
+      - Test footage: rec8 (bench: both phones for 0-1425 s, Main only
+        from 2850 s; the second stretch needs Secondary's later
+        segments, which are not in the store).
+      Done when rec8's whole game renders with its lines meeting at the
+      seam in all three stretches, its pitch as close to its paint in
+      each as in the one fitted today (near touchline about 2 px), and
+      its play clips at 0 and 3000 s score no worse than the clip at
+      600 s does now.
 - [ ] Pixel 11 Pro reports a 108.8 deg horizontal field of view but its
       recorded frame is ~104 deg (stitcher's focal estimate); the Pixel
       11's 103.6 deg matches. Check `CameraSelection.horizontalFovDeg`
