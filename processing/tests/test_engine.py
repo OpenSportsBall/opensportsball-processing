@@ -211,6 +211,46 @@ def test_goals_are_found_again_after_a_tap_refit(tmp_path, monkeypatch, capsys):
     assert json.loads((pd / "goals.json").read_text()) == {"goals": []} and st["pitch"]["round"] == 2
 
 
+def test_a_point_left_at_the_pictures_edge_wasnt_seen(tmp_path, monkeypatch):
+    """A corner the fit puts off the panorama is offered just inside its edge: left there ("fromFit"),
+    it is not a tap of where the fit has it."""
+    job = make_job(tmp_path)
+    pd = job.rec / "pitch"
+    pd.mkdir()
+    (pd / "review.json").write_text(json.dumps({
+        "points": {"left corner flag": {"yaw": 1, "pitch": 2}, "far left corner flag": {"yaw": -40, "pitch": -1}},
+        "pointsOffPanorama": ["far left corner flag"]}))
+    monkeypatch.setattr(engine, "step", lambda *a, **k: None)
+    monkeypatch.delenv("OSB_JOINT_AUTO", raising=False)
+    engine.apply_answers(job, job.state(), {"pitch": {"round": 1, "points": {
+        "left corner flag": {"fromFit": True}, "far left corner flag": {"fromFit": True}}}}, 0)
+    taps = json.loads((pd / "taps.json").read_text())
+    assert taps["left corner flag"]["fromFit"] and taps["left corner flag"]["yaw"] == 1
+    assert taps["far left corner flag"].get("skipped") and "yaw" not in taps["far left corner flag"]
+
+
+def test_the_games_format_goes_with_the_points_and_cant_be_changed_by_approving(tmp_path, monkeypatch):
+    """The format says which goals size the pitch: a new one is saved for the refit (pitch/format.json),
+    and approving the pitch drawn for another format is refused."""
+    job = make_job(tmp_path)
+    pd = job.rec / "pitch"
+    pd.mkdir()
+    (pd / "review.json").write_text(json.dumps({"points": {"left corner flag": {"yaw": 1, "pitch": 2}}}))
+    monkeypatch.setattr(engine, "step", lambda *a, **k: None)
+    monkeypatch.delenv("OSB_JOINT_AUTO", raising=False)
+    st = job.state()
+    engine.apply_answers(job, st, {"pitch": {"round": 1, "approve": True, "format": "9v9"}}, 0)
+    assert st["pitch"]["status"] == "pending" and "11v11" in st["pitch"]["problem"] and not (pd / "format.json").exists()
+    engine.apply_answers(job, st, {"pitch": {"round": 1, "approve": True, "format": "9v9"}}, 0)
+    assert st["pitch"]["status"] == "pending"  # asking twice doesn't make the drawn pitch a 9v9 one
+    engine.apply_answers(job, st, {"pitch": {"round": 1, "format": "9v9",
+                                             "points": {"left corner flag": {"fromFit": True}}}}, 0)
+    assert json.loads((pd / "format.json").read_text()) == {"format": "9v9", "chosenBy": "user"}
+    assert st["pitch"]["round"] == 2
+    engine.apply_answers(job, st, {"pitch": {"round": 2, "approve": True, "format": "9v9"}}, 0)
+    assert st["pitch"]["status"] == "approved"
+
+
 # ------------------------------------------------- no stitch: cameras question
 
 
@@ -706,7 +746,7 @@ def asked_job(tmp_path):
 def flags(**kw):
     import argparse
 
-    base = dict(left=None, approve=False, closeup=[], pano=[], point=[], keep=[], skip=[], share=False)
+    base = dict(left=None, approve=False, closeup=[], pano=[], point=[], keep=[], skip=[], share=False, format=None)
     return argparse.Namespace(**{**base, **kw})
 
 

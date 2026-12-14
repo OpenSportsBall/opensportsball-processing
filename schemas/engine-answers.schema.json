@@ -72,6 +72,14 @@
         "share": {
           "type": "boolean",
           "description": "Whether the user agreed to share this pitch map and these points to improve pitch detection (the app's switch, on by default). The engine records it; the app sends."
+        },
+        "format": {
+          "enum": [
+            "11v11",
+            "9v9",
+            "7v7"
+          ],
+          "description": "The game's format, when the user chose it in the pitch check: the goals of that format size the pitch. Sent with points; with approve only when it is the format the question showed."
         }
       },
       "oneOf": [

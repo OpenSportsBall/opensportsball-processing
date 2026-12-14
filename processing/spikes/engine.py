@@ -170,6 +170,7 @@ TEAMS_K = 8                   # teams.py components: kits, keepers, referee, and
 CLOSEUP_DEG = (9.0, 6.0)      # a keypoint's close-up: this much panorama (yaw, pitch) around it
 CLOSEUP_SCALE = 3             # close-up pixels per panorama pixel
 QUESTIONS = ("cameras", "pitch")
+FORMATS = ("11v11", "9v9", "7v7")  # pitch.FORMATS; the first is what a game is taken for until the user says
 HEARTBEAT_S = 60.0
 # Failures a user can understand, found by the line a step ends with.
 KNOWN_FAILURES = [
@@ -593,7 +594,13 @@ def apply_answers(job: Job, st: dict, answers: dict, seg: int) -> None:
     a = answers.get("pitch")
     if a and a["round"] == st["pitch"]["round"] and st["pitch"]["status"] == "pending":
         st["pitch"].pop("problem", None)
-        if a.get("approve") and st["pitch"].get("approveAllowed") is False:
+        fmt_path = job.rec / "pitch" / "format.json"
+        was = json.loads(fmt_path.read_text()).get("format") if fmt_path.exists() else FORMATS[0]
+        if a.get("approve") and a.get("format", was) != was:
+            st["pitch"]["problem"] = (f"the pitch drawn is a {was} one: send its points with the new format, "
+                                      "so that it is fitted again, before approving")
+            emit("answer", question="pitch", result="rejected", round=st["pitch"]["round"])
+        elif a.get("approve") and st["pitch"].get("approveAllowed") is False:
             st["pitch"]["problem"] = ("mark the pitch first: the phones couldn't be stitched, so the lines are "
                                       "drawn through rough cameras until the marked points fit them")
             emit("answer", question="pitch", result="rejected", round=st["pitch"]["round"])
@@ -602,6 +609,9 @@ def apply_answers(job: Job, st: dict, answers: dict, seg: int) -> None:
             st["pitch"]["approvedRound"] = a["round"]
             emit("answer", question="pitch", result="approved")
         elif a.get("points"):
+            if a.get("format"):
+                # The game's format says which goals size the pitch (pitch.py taps): saved for this refit.
+                fmt_path.write_text(json.dumps({"format": a["format"], "chosenBy": "user"}, indent=1))
             review = json.loads((job.rec / "pitch" / "review.json").read_text())
             taps = {}
             now = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -609,8 +619,12 @@ def apply_answers(job: Job, st: dict, answers: dict, seg: int) -> None:
                 if p.get("skipped"):
                     taps[name] = {"skipped": True, "at": now}
                 elif p.get("fromFit"):
+                    # A point the fit puts off the panorama was offered at its edge, not where the fit
+                    # has it: left where it was offered, it is one that wasn't seen.
                     fit = review["points"].get(name)
-                    if fit:
+                    if name in review.get("pointsOffPanorama", ()):
+                        taps[name] = {"skipped": True, "at": now}
+                    elif fit:
                         taps[name] = {**fit, "fromFit": True, "at": now}
                 else:
                     taps[name] = {"yaw": p["yaw"], "pitch": p["pitch"], "at": now}
@@ -682,6 +696,9 @@ def write_questions(job: Job, st: dict) -> dict:
     paint = rec / "pitch" / "paint.json"
     if paint.exists():
         pitch_q["lineColour"] = json.loads(paint.read_text())
+    fmt = rec / "pitch" / "format.json"
+    pitch_q["format"] = {**(json.loads(fmt.read_text()) if fmt.exists() else {"format": FORMATS[0], "chosenBy": "default"}),
+                         "options": list(FORMATS)}
     if st["pitch"].get("approveAllowed") is False:
         pitch_q["approveAllowed"] = False
     if st["pitch"].get("problem"):
@@ -727,19 +744,23 @@ def ask_pitch(approve_allowed: bool) -> dict:
     else:
         how.append("Approving isn't allowed yet (approveAllowed is false): mark the points first.")
     how += [
-        "They don't: say where keypoints really are, at least four spread over both ends of the pitch. "
+        "They don't: say where the points really are: the pitch's four corners, and any point on the halfway "
+        "line close to the cameras (it needn't be the line's end). All four corners, where they can be seen. "
         "osb-engine answer <job> pitch --closeup 'NAME=X,Y' ... with X,Y the pixel in that point's close-up image "
         "(points.NAME.closeup.image) where the keypoint really is; or --pano 'NAME=X,Y' in the background "
         "image's pixels; or --point 'NAME=YAW,PITCH' in panorama degrees.",
         "--keep NAME for a point the fit already has right (it then holds the fit there); "
         "--skip NAME for one that can't be seen. Points not named are left out of the refit.",
+        "--format 11v11|9v9|7v7 with the points when the game isn't the format the question shows (format.format): "
+        "the goals of that format size the pitch.",
         "Then apply it: osb-engine prepare <job> --answers <recording>/engine/answers.json. The engine refits "
         "and asks again with the next round; approve once the lines sit on the paint.",
         SHARE_NOTE]
     return {"ask": ("overlay is the empty pitch (background) with the fitted pitch drawn on it in red. Do the red "
                     "lines sit on the painted lines everywhere: touchlines, goal lines, penalty and goal areas, "
-                    "halfway line, centre circle? Each point's close-up shows one named keypoint enlarged, with "
-                    "the fitted lines in red and a ring where the fit puts the keypoint (closeup.fit). "
+                    "halfway line, centre circle? Each point's close-up shows one named point enlarged, with "
+                    "the fitted lines in red and a ring where the fit puts it (closeup.fit). A corner the fit "
+                    "puts outside the picture is offered at the picture's edge: move it, or skip it. "
                     "A wrong pitch spoils everything after it, so look at both ends and the far side."),
             "howToAnswer": how}
 
@@ -886,6 +907,8 @@ def build_answer(q: dict, question: str, a) -> dict:
         ans["leftPhone"] = a.left
         return ans
     ans["share"] = bool(a.share)
+    if question == "pitch" and a.format:
+        ans["format"] = a.format
     if question == "pitch":
         at, pano_px, deg = _pairs(a.closeup, "--closeup"), _pairs(a.pano, "--pano"), _pairs(a.point, "--point")
         named = [*at, *pano_px, *deg, *a.keep, *a.skip]
@@ -894,6 +917,8 @@ def build_answer(q: dict, question: str, a) -> dict:
                 raise bad("--approve stands alone: approve the pitch as drawn, or give points to refit it")
             if d.get("approveAllowed") is False:
                 raise bad("the pitch can't be approved yet: mark its points first (approveAllowed is false)")
+            if a.format and a.format != (d.get("format") or {}).get("format", FORMATS[0]):
+                raise bad("--format changes the pitch: give it with points (--keep the ones that are right), not --approve")
             ans["approve"] = True
             return ans
         if not named:
@@ -1759,6 +1784,7 @@ def main() -> int:
     g.add_argument("--keep", action="append", default=[], metavar="NAME", help="pitch: the fit has this keypoint right")
     g.add_argument("--skip", action="append", default=[], metavar="NAME", help="pitch: this keypoint can't be seen")
     g.add_argument("--share", action="store_true", help="pitch: the user agreed to share this result")
+    g.add_argument("--format", choices=FORMATS, help="pitch: the game's format (which goals size the pitch); with points")
     a = ap.parse_args()
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)

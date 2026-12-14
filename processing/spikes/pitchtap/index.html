@@ -232,6 +232,7 @@ function draw() {
   const li = showLines && paint && linesFor(pick);
   if (li) ctx.drawImage(li, -view.x * view.s, -view.y * view.s, img.width * view.s, img.height * view.s);
   if (review && showFit) drawFit();
+  drawOutline();
   meta.points.forEach((p, k) => {
     const t = taps[p.name];
     if (!t || t.skipped) return;
@@ -256,6 +257,38 @@ function polyline(pts, close) {
   });
   if (close) ctx.closePath();
   ctx.stroke();
+}
+
+// The pitch's outline as the tapped corners alone give it, drawn as they are placed: a straight line on
+// the ground is a great circle through the camera, so two tapped points give the whole line with no fit.
+// The halfway line is the one through its tapped point that meets the goal lines where they meet each other.
+const dirOf = t => { const y = t.yaw * Math.PI / 180, p = t.pitch * Math.PI / 180;
+  return [Math.sin(y) * Math.cos(p), Math.sin(p), Math.cos(y) * Math.cos(p)]; };
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const unit = a => { const n = Math.hypot(...a); return a.map(x => x / n); };
+function arc(a, b) {
+  const w = Math.acos(Math.max(-1, Math.min(1, a[0] * b[0] + a[1] * b[1] + a[2] * b[2]))), pts = [];
+  for (let i = 0; i <= 240; i++) {
+    const f = i / 240, ka = Math.sin((1 - f) * w) / Math.sin(w), kb = Math.sin(f * w) / Math.sin(w);
+    const d = [0, 1, 2].map(k => ka * a[k] + kb * b[k]);
+    pts.push([Math.atan2(d[0], d[2]) * 180 / Math.PI, Math.asin(Math.max(-1, Math.min(1, d[1]))) * 180 / Math.PI]);
+  }
+  polyline(pts);
+}
+function drawOutline() {
+  const at = n => (taps[n] && !taps[n].skipped) ? dirOf(taps[n]) : null;
+  const nl = at("left corner flag"), fl = at("far left corner flag"), nr = at("right corner flag"),
+        fr = at("far right corner flag"), h = at("halfway line near the camera");
+  ctx.lineWidth = 1.2; ctx.strokeStyle = "rgba(255, 120, 40, .9)";
+  // Not the near touchline: its two flags are nearly opposite each other as the camera sees them (173 deg
+  // on rec8), and a few pixels at either swings the line between them by degrees in front of the camera.
+  const apart = (a, b) => Math.acos(a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) * 180 / Math.PI;
+  [[nl, fl], [fl, fr], [fr, nr], [nl, nr]].forEach(([a, b]) => { if (a && b && apart(a, b) < 150) arc(a, b); });
+  if (nl && fl && nr && fr && h) {
+    const nh = cross(h, cross(cross(nl, fl), cross(nr, fr)));
+    const down = v => unit(v[1] < 0 ? v.map(x => -x) : v);  // the meeting point on the ground, not its opposite in the sky
+    arc(h, down(cross(nh, cross(fl, fr))));
+  }
 }
 
 function drawFit() {
@@ -331,7 +364,7 @@ document.getElementById("zoom").onclick = () => zoomTo(meta.points[cur].name);
 document.getElementById("all").onclick = () => fitAll();
 document.getElementById("accept").onclick = () => {
   const name = meta.points[cur].name, f = review && review.points[name];
-  if (!f) return;
+  if (!f || (review.pointsOffPanorama || []).includes(name)) return;  // off the picture: offered at its edge, not where the fit has it
   taps[name] = { yaw: f.yaw, pitch: f.pitch, fromFit: true };
   post(name, { yaw: f.yaw, pitch: f.pitch, fromFit: true });
   const next = meta.points.findIndex((p, k) => k > cur && !taps[p.name]);

@@ -180,6 +180,10 @@
             "type": "string"
           },
           "description": "The possible answers and the `answer` command for each."
+        },
+        "format": {
+          "type": "object",
+          "description": "The game's format as the engine has it: format (one of options), chosenBy (default or user), options. It decides which goals size the pitch; fit.sizedBy says what did (taps, paint, goals or unknown)."
         }
       }
     },

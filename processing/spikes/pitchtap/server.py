@@ -3,12 +3,14 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Local page for tapping pitch keypoints on a recording's background panorama.
 
-    uv run processing/spikes/pitchtap/server.py footage/rec4 [port]
+    uv run processing/spikes/pitchtap/server.py footage/rec4 [port] [--all]
 
 Serves <recording>/pitch/background.png and saves every tap to
 <recording>/pitch/taps.json: {point name: {"yaw", "pitch" (panorama degrees,
 yaw right +, pitch down +), "at"}} or {"skipped": true}. The points are the
-ones pitch.py's taps mode refits with (pitch.TAP_POINTS). If pitch.py's review
+five the pitch check asks for (pitch.FIVE_POINTS: the four corners and a
+point on the halfway line near the cameras); with --all also the box and
+circle keypoints and the post bases, which pitch.py's taps mode still fits. If pitch.py's review
 mode has written <recording>/pitch/review.json, the page also draws the fit
 (markings, goal frames, where it puts each point) so a reviewer can accept a
 point where the fit has it ("fromFit": true) or tap it where it really is.
@@ -37,27 +39,34 @@ LOCK = threading.Lock()
 # Kept in step with pitch.py (importing it would pull in torch for a page server).
 YAW_RANGE, PITCH_RANGE, DEG_PER_PX = (-100.0, 100.0), (-2.0, 38.0), 0.03
 PAINTS = ["white", "yellow", "orange", "red", "blue"]  # pitch.py's line_mask colours
+# The five points the pitch check asks for (pitch.FIVE_POINTS). `server.py <recording> [port] --all` adds
+# the box and circle keypoints and the post bases it asked for until 2026-12, which pitch.py still fits.
 POINTS = [
     ("{e} corner flag", "where the near touchline meets the goal line"),
+    ("far {e} corner flag", "where the far touchline meets the goal line"),
+]
+CENTRE_POINTS = [
+    ("halfway line near the camera", "any point on the halfway line, as close to the cameras as it can be seen"),
+]
+MORE_POINTS = [
     ("{e} 18-yard goal-line corner", "where the 18-yard box's near side meets the goal line"),
     ("{e} 18-yard front corner", "the 18-yard box's near front corner"),
     ("{e} 6-yard goal-line corner", "where the 6-yard box's near side meets the goal line"),
     ("{e} 6-yard front corner", "the 6-yard box's near front corner"),
     ("{e} near post base", "the foot of the goal post nearer the near touchline"),
 ]
-
-
-CENTRE_POINTS = [
+MORE_CENTRE_POINTS = [
     ("halfway far end", "where the halfway line meets the far touchline"),
     ("circle near crossing", "where the centre circle crosses the halfway line, on the near side"),
     ("circle far crossing", "where the centre circle crosses the halfway line, on the far side"),
 ]
 
 
-def make_handler(rec: Path):
+def make_handler(rec: Path, every: bool = False):
     taps_path = rec / "pitch" / "taps.json"
-    points = [{"name": n.format(e=e), "hint": h, "end": e} for e in ("left", "right") for n, h in POINTS]
-    points += [{"name": n, "hint": h, "end": "centre"} for n, h in CENTRE_POINTS]
+    per_end, centre = POINTS + (MORE_POINTS if every else []), CENTRE_POINTS + (MORE_CENTRE_POINTS if every else [])
+    points = [{"name": n.format(e=e), "hint": h, "end": e} for e in ("left", "right") for n, h in per_end]
+    points += [{"name": n, "hint": h, "end": "centre"} for n, h in centre]
 
     paint_path = rec / "pitch" / "paint.json"
 
@@ -146,11 +155,12 @@ def make_handler(rec: Path):
     return Handler
 
 
-def main(rec: Path, port: int) -> None:
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(rec))
+def main(rec: Path, port: int, every: bool = False) -> None:
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(rec, every))
     print(f"pitch keypoints for {rec} at http://localhost:{port}", flush=True)
     server.serve_forever()
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else 8774)
+    args = [a for a in sys.argv[1:] if a != "--all"]
+    main(Path(args[0]), int(args[1]) if len(args) > 1 else 8774, "--all" in sys.argv)

@@ -40,6 +40,22 @@ period, nothing but play, cut short) the split has to get right.
 
     cd processing && uv run --extra dev pytest tests/test_jointfit.py tests/test_phases.py
 
+The stitch levelled to the phones' gravity sensors (`follow.level`) is
+tested without footage on a made-up mount tipped the way a stitcher
+leaves it: both phones' readings recovered, a reading taken in the hand
+outvoted or ignored, an upside-down phone not read, and no levelling
+when there is no reading to trust.
+
+    cd processing && uv run --extra dev pytest tests/test_level.py
+
+The pitch refitted with tapped keypoints (`pitch.refit_with_taps`) is
+tested without footage on a made-up pitch whose lines are painted into
+an empty mask: a first fit as wrong as rec8's doesn't hold the refit, a
+good one is refined as before, the taps alone give the pitch and the
+camera, and too few taps don't stand alone.
+
+    cd processing && uv run --extra dev pytest tests/test_pitch_taps.py
+
 Goals staying with the pitch map they are drawn on (in the kept map's
 metres when rejected, found again on a tapped map's goal lines, a tapped
 post fixing its goal) is tested without footage too, on goal frames
