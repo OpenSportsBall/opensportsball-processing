@@ -1306,6 +1306,7 @@ GOAL_SEEN_WIDTHS = (2.0, 13.0)  # looked for, in the map's own metres (its size 
 # right at 110.5 m, which the goals then made 115.7), and a size the paint got wrong is wrong by more
 # (rec8: 68 m for 101). Where nothing else sized it (a format without modelled boxes) the goals do.
 GOAL_SIZE_TOL = 0.04
+GOAL_REFIT_HEIGHT = 1.3    # the refit at the goals' size may move the camera's height by this factor, no more
 GOAL_OVER_PAINT_TOL = 0.10
 
 
@@ -1500,6 +1501,15 @@ def refit_with_taps(dist: np.ndarray, pano: Pano, v0, obs: dict, verbose: bool =
     # the goals holds it, the refit lets it go again (CI's Linux: 120 m from a 104 m start). By the
     # goals as they read on the refit, or, if they can't be read on it, as they read before it.
     again = PitchPose(grown(again.vector(), more[0] if more is not None else f * pose.L / again.L))
+    # ... and only if the refit is still the same camera: with no boxes on the paint to hold it, it also
+    # lets the camera's height go (the same run: 0.57 m up for 3.0, the taps as close through the warp).
+    held = PitchPose(grown(pose.vector(), f))
+    e0, e1 = tap_score(tap_errors(held, pano, obs)), tap_score(tap_errors(again, pano, obs))
+    if not 1 / GOAL_REFIT_HEIGHT <= again.h / held.h <= GOAL_REFIT_HEIGHT or e1 > max(2 * e0, e0 + 5.0):
+        if verbose:
+            print(f"  the refit at the goals' size moved the camera to {again.h:.2f} m up (taps {e1:.1f} px for {e0:.1f}):"
+                  f" the fit is kept as it was, at that size")
+        again = held
     return again, start + f", sized by the goals (was {pose.L:.1f} m long)"
 
 
@@ -1514,6 +1524,11 @@ def _refit_with_taps(dist, pano, v0, obs, verbose, near, by_paint, only, length)
             s = tap_score(e) if near is None else float(np.sqrt(np.mean(np.square(list(e.values()))))) + rms
             s += sized_off_paint(dist, pano, pose) if by_paint else 0.0
             s = s if pose.h > 0.5 and np.isfinite(s) else float("inf")
+            if by_paint and not PLAUSIBLE_L[0] <= pose.L <= PLAUSIBLE_L[1]:
+                # Where the boxes and circle aren't on the paint nothing holds this fit: on an outline
+                # alone the same start ended 132 m long on a Mac and, on CI's x86 Linux, 237 m with the
+                # camera a metre up, the taps as close. A pitch no pitch is as long as is not the one.
+                s = float("inf")
             if verbose:
                 print(f"  from {name}: taps median {np.median(list(e.values())):.1f} px, worst {max(e.values()):.1f}; "
                       + (f"near touchline rms {rms:.1f} px, worst {worst:.1f}; " if near is not None else "")
