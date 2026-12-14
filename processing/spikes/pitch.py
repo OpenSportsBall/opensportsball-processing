@@ -1496,10 +1496,10 @@ def refit_with_taps(dist: np.ndarray, pano: Pano, v0, obs: dict, verbose: bool =
     with_near = near if start.endswith("with the near touchline") else None
     again = fit_lines_and_taps(dist, pano, grown(pose.vector(), f), obs, with_near, only)
     more = size_by_goals(goal_dt, pano, again, fmt)
-    if more is not None:
-        # The picture as fitted, at the goals' size. Whatever the refit made of the size: where nothing
-        # but the goals holds it, the refit lets it go again (CI's Linux: 120 m from a 104 m start).
-        again = PitchPose(grown(again.vector(), more[0]))
+    # The picture as fitted, at the goals' size, whatever the refit made of the size: where nothing but
+    # the goals holds it, the refit lets it go again (CI's Linux: 120 m from a 104 m start). By the
+    # goals as they read on the refit, or, if they can't be read on it, as they read before it.
+    again = PitchPose(grown(again.vector(), more[0] if more is not None else f * pose.L / again.L))
     return again, start + f", sized by the goals (was {pose.L:.1f} m long)"
 
 

@@ -441,10 +441,11 @@ def test_a_pitch_with_no_boxes_is_sized_by_its_goals():
     obs = five(true, pano)
     plain, _ = P.refit_with_taps(dist, pano, WRONG, obs, verbose=False)
     pose, start = P.refit_with_taps(dist, pano, WRONG, obs, verbose=False, goal_dt=goals_dt(true, pano, 7.32))
-    assert "goals" in start, start
-    assert pose.L == pytest.approx(true.L, rel=0.04) and pose.h == pytest.approx(true.h, rel=0.05)
-    assert max(P.tap_errors(pose, pano, obs).values()) < 8.0
-    assert abs(plain.L - true.L) > abs(pose.L - true.L) or "agree" in start
+    said = f"{start}: {pose.L:.1f} x {pose.W:.1f} m, camera {pose.h:.2f} m up; without the goals {plain.L:.1f} m"
+    assert "goals" in start, said
+    assert pose.L == pytest.approx(true.L, rel=0.04) and pose.h == pytest.approx(true.h, rel=0.05), said
+    assert max(P.tap_errors(pose, pano, obs).values()) < 8.0, said
+    assert abs(plain.L - true.L) > abs(pose.L - true.L) or "agree" in start, said
 
 
 def test_goals_size_a_fit_that_came_out_far_too_big_or_small():
